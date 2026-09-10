@@ -1,0 +1,186 @@
+// phcstring_tests.nv — the line that goes in the database column,
+// both ways, and the reason `memory_bytes_for` is separate from
+// `verify`.
+//
+// The encoded string in every case below was produced by the reference
+// implementation for password "password" and salt "somesalt12345678"
+// under Argon2id, three passes over 32 KiB, four lanes — so the base64
+// spelling, the field order and the unpadded tail are all measured
+// against what every other Argon2 writes, and not against what this
+// package happens to write.
+//
+// RED ON PURPOSE: every body is a `todo()`.  Run with `--isolate`.
+
+use std.test
+use std.bytes
+use argon2
+use phcstring
+
+// The reference implementation's own output for the small parameter
+// set the vector suite uses.
+fn sample() -> Str
+    "\$argon2id\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"
+
+@test
+fn test_a_reference_string_decodes_to_the_parameters_that_made_it() [io]
+    test.case("the six fields come back as parameters, salt and tag")
+    match phcstring.decode(sample())
+        Err(_) => test.fail("this string came out of the reference implementation")
+        Ok(h)  =>
+            test.assert(h.params.kind == Argon2id)
+            test.assert(h.params.version == Argon2V13)
+            test.assert_eq(h.params.memory_kib, 32)
+            test.assert_eq(h.params.time_cost, 3)
+            test.assert_eq(h.params.lanes, 4)
+            test.assert_eq(h.params.tag_len, 32)
+
+            test.case("the salt is the sixteen bytes, unpadded base64 notwithstanding")
+            test.assert_eq(bytes.len(h.salt), 16)
+            test.assert_eq_str(bytes.to_hex(h.salt), bytes.to_hex(bytes.from_str("somesalt12345678")))
+
+            test.case("and the tag is the one the vector suite expects")
+            test.assert_eq_str(bytes.to_hex(h.tag),
+                "cd342db86d5658c8e3267ba1c32c14f66bd95c49ca2c842dbff0e298d37817c9")
+
+@test
+fn test_encoding_reproduces_the_reference_spelling_byte_for_byte() [io]
+    // The tail of a PHC field is standard base64 with the `=` padding
+    // REMOVED, and `std.bytes` emits it padded — so this case is the
+    // one that catches a codec that forgot to strip.  A string with
+    // the padding left on is one no other implementation reads.
+    test.case("the encoder writes what the reference wrote")
+    let tag = bytes.from_hex("cd342db86d5658c8e3267ba1c32c14f66bd95c49ca2c842dbff0e298d37817c9") ?? bytes.zeros(32)
+    match argon2.params(Argon2id, 32, 3, 4, 32)
+        Err(_) => test.fail("32 KiB over four lanes is legal")
+        Ok(p)  =>
+            match phcstring.encode(p, bytes.from_str("somesalt12345678"), tag)
+                Err(_) => test.fail("a 16-byte salt and a 32-byte tag are what these parameters ask for")
+                Ok(s)  => test.assert_eq_str(s, sample())
+
+@test
+fn test_the_memory_demand_is_readable_without_agreeing_to_spend_it() [io]
+    // The function the design exists for.  A row from a database is a
+    // number somebody else chose, and reading it must not cost what
+    // honouring it would.
+    test.case("the sample asks for 32 blocks, which is 32768 bytes")
+    match phcstring.memory_bytes_for(sample())
+        Err(_) => test.fail("this string came out of the reference implementation")
+        Ok(n)  => test.assert_eq(n, 32 * 1024)
+
+    test.case("a hostile row asks for four gigabytes, and says so before anything is allocated")
+    match phcstring.memory_bytes_for("\$argon2id\$v=19\$m=4194304,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k")
+        Err(_) => test.fail("a large m is well-formed; it is expensive, which is a different thing")
+        Ok(n)  => test.assert_eq(n, 4194304 * 1024)
+
+    test.case("and it agrees with what the decoded parameters would have said")
+    match phcstring.decode(sample())
+        Err(_) => test.fail("this string came out of the reference implementation")
+        Ok(h)  => test.assert_eq(argon2.memory_bytes(h.params), 32 * 1024)
+
+@test
+fn test_verification_answers_true_false_and_unreadable_as_three_things() [io]
+    let mem = bytes.zeros(32 * 1024)
+
+    test.case("the right password is Ok(true)")
+    match phcstring.verify(sample(), bytes.from_str("password"), mem)
+        Err(_) => test.fail("this string came out of the reference implementation")
+        Ok(ok) => test.assert(ok)
+
+    test.case("the wrong password is Ok(false) — an answer, not an error")
+    match phcstring.verify(sample(), bytes.from_str("Password"), mem)
+        Err(_) => test.fail("a wrong password is a login attempt, not a malformed row")
+        Ok(ok) => test.assert(ok == false)
+
+    test.case("an unreadable row is Err — a database problem, logged differently")
+    match phcstring.verify("not a phc string", bytes.from_str("password"), mem)
+        Ok(_)  => test.fail("that is not a hash")
+        Err(e) =>
+            match e
+                Argon2BadEncoding(_) => test.assert(true)
+                _                    => test.fail("the refusal names the encoding")
+
+    test.case("and a buffer smaller than the demand is refused rather than used")
+    match phcstring.verify(sample(), bytes.from_str("password"), bytes.zeros(1024))
+        Ok(_)  => test.fail("verifying with less memory would compute a different function")
+        Err(e) =>
+            match e
+                Argon2MemoryBufferTooSmall(got, want) =>
+                    test.assert_eq(got, 1024)
+                    test.assert_eq(want, 32 * 1024)
+                _                                     => test.fail("the refusal names the working buffer")
+
+@test
+fn test_a_keyed_hash_needs_the_key_the_string_does_not_carry() [io]
+    // The PHC format has no field for the key K or the associated data
+    // X, which is the whole value of K: the row in the database is not
+    // enough to attack offline.  So a hash made with a key verifies
+    // only for a caller that already holds it, and the same string
+    // read WITHOUT the key answers false rather than erroring — the
+    // string is well-formed, the derivation simply did not match.
+    let mem = bytes.zeros(32 * 1024)
+    let key = bytes.from_hex("0303030303030303") ?? bytes.zeros(8)
+    let ad = bytes.from_hex("040404040404040404040404") ?? bytes.zeros(12)
+
+    test.case("the unkeyed sample does not verify when a key is supplied")
+    match phcstring.verify_keyed(sample(), bytes.from_str("password"), key, ad, mem)
+        Err(_) => test.fail("the string is well-formed; the key is what differs")
+        Ok(ok) => test.assert(ok == false)
+
+    test.case("and with two empty arguments it agrees with the unkeyed form")
+    match phcstring.verify_keyed(sample(), bytes.from_str("password"), bytes.zeros(0),
+                                 bytes.zeros(0), mem)
+        Err(_) => test.fail("empty key and empty associated data are legal")
+        Ok(ok) => test.assert(ok)
+
+    test.case("a malformed row is still Err, key or no key")
+    match phcstring.verify_keyed("not a phc string", bytes.from_str("password"), key, ad, mem)
+        Ok(_)  => test.fail("that is not a hash")
+        Err(e) =>
+            match e
+                Argon2BadEncoding(_) => test.assert(true)
+                _                    => test.fail("the refusal names the encoding")
+
+@test
+fn test_a_string_this_package_cannot_read_is_named_rather_than_guessed() [io]
+    test.case("a variant that is not one of the three")
+    match phcstring.decode("\$argon2xyz\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k")
+        Ok(_)  => test.fail("there are three Argon2 variants and that is not one")
+        Err(e) =>
+            match e
+                Argon2UnknownVariant => test.assert(true)
+                _                    => test.fail("the refusal names the variant")
+
+    test.case("a version that is neither 16 nor 19")
+    match phcstring.decode("\$argon2id\$v=17\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k")
+        Ok(_)  => test.fail("17 is not a version of Argon2")
+        Err(e) =>
+            match e
+                Argon2UnknownVersion(got) => test.assert_eq(got, 17)
+                _                         => test.fail("the refusal names the version")
+
+    test.case("a bcrypt hash, which is the neighbouring format and not this one")
+    match phcstring.decode("\$2b\$12\$GhvMmNVjRW29ulnudl.LbuAnUtN/LRfe1JsBm1Xu6LE3059z5Tr8m")
+        Ok(_)  => test.fail("bcrypt is a different function with a different format")
+        Err(e) =>
+            match e
+                Argon2UnknownVariant => test.assert(true)
+                Argon2BadEncoding(_) => test.assert(true)
+                _                    => test.fail("the refusal names the variant or the encoding")
+
+@test
+fn test_a_hash_weaker_than_the_current_policy_asks_to_be_replaced() [io]
+    // The upgrade path: a login is the one moment a server holds a
+    // plaintext password, so it is the one moment it can re-hash a row
+    // that was made under weaker parameters.
+    test.case("the 32 KiB sample is weaker than the 64 MiB preset")
+    match phcstring.needs_rehash(sample(), argon2.rfc9106_low_memory())
+        Err(_) => test.fail("this string came out of the reference implementation")
+        Ok(b)  => test.assert(b)
+
+    test.case("and a row already at the wanted parameters does not")
+    match argon2.params(Argon2id, 32, 3, 4, 32)
+        Err(_) => test.fail("32 KiB over four lanes is legal")
+        Ok(p)  =>
+            match phcstring.needs_rehash(sample(), p)
+                Err(_) => test.fail("this string came out of the reference implementation")
+                Ok(b)  => test.assert(b == false)

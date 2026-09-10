@@ -1,0 +1,190 @@
+// phcstring.nv — the one line that goes in the database column, and
+// the verification that reads it back.
+//
+// Every body is a `todo()`.  The signatures and the effect rows are
+// the design and the compiler checks them as claims.
+//
+// THE FORMAT.  The PHC string format is what every Argon2
+// implementation writes, and it looks like this:
+//
+//   $argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQxMjM0NTY3OA$ZNOIrrAHtmQzbCNX391HxJY0DBLY7ofdM/Ba6SOqVxg
+//    └ variant  └ version └ cost fields   └ salt              └ tag
+//
+// Six `$`-separated fields, the last two base64 with the padding
+// removed.  Everything needed to reproduce the tag is in the line, and
+// that is the point: a stored hash stays verifiable when the server's
+// configured cost is raised, so raising it for new passwords does not
+// lock out the users whose hashes were made under the old one.
+//
+// IT IS ALSO UNTRUSTED INPUT, AND THAT SHAPES THIS MODULE.  The cost
+// fields in a string the server did not just write are a number
+// somebody else chose.  `m=4194304` is a four-gigabyte demand.  So
+// `memory_bytes_for` exists and is the first thing a caller should
+// call: it reads the demand out of the string WITHOUT deriving
+// anything, so a policy — "nothing above 128 MiB" — is a comparison
+// rather than an experiment.  `verify` then takes the buffer the
+// caller decided to hand over.
+//
+// BASE64 HERE IS NOT `bytes.to_base64`.  The PHC format uses standard
+// base64 with the `=` padding stripped, and `std.bytes` emits it
+// padded.  The difference is a suffix and the codec below owns it;
+// a caller never sees either spelling, which is the reason `encode`
+// and `decode` are functions rather than a documented recipe.
+
+// A decoded PHC string: everything needed to verify a password against
+// it, and nothing else.
+//
+// It comes out of `decode` and never out of a literal — the salt and
+// the tag have to agree with `params.tag_len`, and `decode` is where
+// that is checked.
+pub struct Argon2Phc
+    // The parameters the tag was produced under, including the version
+    // the `v=` field named.
+    params: Argon2Params
+    // The salt, decoded from the fifth field.  At least
+    // `ARGON2_SALT_BYTES_LEAST` bytes.
+    salt: Bytes
+    // The tag, decoded from the sixth field.  Exactly
+    // `params.tag_len` bytes.
+    tag: Bytes
+
+// Write the PHC string for a tag produced under `p` with `salt`.
+//
+// The inverse of `decode` on a well-formed hash.  `tag` must be
+// exactly `p.tag_len` bytes and `salt` at least
+// `ARGON2_SALT_BYTES_LEAST`; both refusals name the length they got.
+//
+// The string is safe to store in a text column as it stands: it holds
+// the salt and the tag but not the password, and the parameters it
+// carries are not secret.
+//
+// ```novo
+// use std.bytes
+// use argon2
+// use phcstring
+//
+// fn main() [io]
+//     match phcstring.encode(argon2.rfc9106_low_memory(), bytes.zeros(16), bytes.zeros(32))
+//         Ok(s)  => println(s)
+//         Err(_) => println("refused")
+// ```
+pub fn encode(p: Argon2Params, salt: Bytes, tag: Bytes) -> Result<Str, Argon2Error> []
+    todo("argon2-nv.phcstring.encode")
+
+// Read a PHC string back into parameters, salt and tag.
+//
+// Refuses `Argon2BadEncoding(at)` with the byte offset where the
+// reading stopped, `Argon2UnknownVariant` for a variant that is not one
+// of the three, and `Argon2UnknownVersion(got)` for a `v=` that is
+// neither 16 nor 19.  It does NOT refuse a large `m=`: reading a
+// string and agreeing to spend its memory are two different decisions,
+// and `memory_bytes_for` is the second one.
+//
+// ```novo
+// use phcstring
+//
+// fn main() [io]
+//     match phcstring.decode("\$argon2id\$v=19\$m=65536,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$ZNOIrrAHtmQzbCNX391HxJY0DBLY7ofdM/Ba6SOqVxg")
+//         Ok(h)  => println("${h.params.memory_kib}")
+//         Err(_) => println("refused")
+// ```
+pub fn decode(encoded: Str) -> Result<Argon2Phc, Argon2Error> []
+    todo("argon2-nv.phcstring.decode")
+
+// How many bytes of working memory this encoded hash demands.
+//
+// CALL THIS BEFORE `verify`, EVERY TIME, on any string the caller did
+// not just produce.  A PHC string from a database row is a number
+// chosen by whoever wrote the row, and `m=4194304` in it is a request
+// for four gigabytes.  This reads the request without deriving
+// anything, so declining it is a comparison:
+//
+//     let want = phcstring.memory_bytes_for(row)!
+//     if want > policy_limit
+//         return Err(...)
+//
+// It answers the same number `argon2.memory_bytes` would answer for
+// the decoded parameters, and it exists separately because a caller
+// should not have to accept the parameters in order to price them.
+//
+// ```novo
+// use phcstring
+//
+// fn main() [io]
+//     match phcstring.memory_bytes_for("\$argon2id\$v=19\$m=65536,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$ZNOIrrAHtmQzbCNX391HxJY0DBLY7ofdM/Ba6SOqVxg")
+//         Ok(n)  => println("${n}")
+//         Err(_) => println("refused")
+// ```
+pub fn memory_bytes_for(encoded: Str) -> Result<Int, Argon2Error> []
+    todo("argon2-nv.phcstring.memory_bytes_for")
+
+// Does `password` produce the tag this encoded hash carries?
+//
+// `Ok(true)` and `Ok(false)` are both answers: the string was
+// well-formed and the password either matched or did not.  `Err` means
+// the string was not a hash this package can read, which is a
+// different thing and a caller should log it differently — a malformed
+// row is a database problem, a false is a login attempt.
+//
+// **The comparison is constant time.**  It folds every differing byte
+// into one accumulator rather than stopping at the first, because an
+// attacker who can submit a guess and measure the answer can otherwise
+// recover a tag one byte at a time.  That is `digest.ct_eq` from
+// crypto-nv, and it is the reason this package has a dependency at all.
+//
+// `memory` must be at least `memory_bytes_for(encoded)` bytes.  Read
+// that first and decide; the refusal here is
+// `Argon2MemoryBufferTooSmall`, which is the right answer but a late
+// one.
+//
+// ```novo
+// use std.bytes
+// use phcstring
+//
+// fn main() [io]
+//     let row = "\$argon2id\$v=19\$m=65536,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$ZNOIrrAHtmQzbCNX391HxJY0DBLY7ofdM/Ba6SOqVxg"
+//     match phcstring.memory_bytes_for(row)
+//         Err(_) => println("unreadable")
+//         Ok(n)  =>
+//             match phcstring.verify(row, bytes.from_str("password"), bytes.zeros(n))
+//                 Ok(ok) => println("${ok}")
+//                 Err(_) => println("unreadable")
+// ```
+pub fn verify(encoded: Str, password: Bytes, memory: Bytes) -> Result<Bool, Argon2Error> []
+    todo("argon2-nv.phcstring.verify")
+
+// The same, for a hash made with `argon2.hash_keyed_into`.
+//
+// The PHC format has no field for the key K or the associated data X,
+// so a hash made with either can only be verified by a caller that
+// already holds them.  That is a property of the format rather than of
+// this package: the string in the database is not enough, on purpose,
+// which is the whole value of K.
+pub fn verify_keyed(encoded: Str, password: Bytes, secret: Bytes, ad: Bytes,
+                    memory: Bytes) -> Result<Bool, Argon2Error> []
+    todo("argon2-nv.phcstring.verify_keyed")
+
+// Should this stored hash be replaced next time the password is known?
+//
+// True when the encoded parameters are weaker than `want` in any
+// dimension, or when the version is the older one.  The caller's move
+// on a true is to re-hash the password it has just successfully
+// verified and store the new string — which is the only moment a
+// server ever holds a plaintext password and can upgrade the row.
+//
+// It is a comparison and not a policy: what `want` should be is the
+// caller's decision, and the two named presets are the two answers RFC
+// 9106 §4 offers.
+//
+// ```novo
+// use argon2
+// use phcstring
+//
+// fn main() [io]
+//     let row = "\$argon2id\$v=19\$m=65536,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$ZNOIrrAHtmQzbCNX391HxJY0DBLY7ofdM/Ba6SOqVxg"
+//     match phcstring.needs_rehash(row, argon2.rfc9106_high_memory())
+//         Ok(b)  => println("${b}")
+//         Err(_) => println("unreadable")
+// ```
+pub fn needs_rehash(encoded: Str, want: Argon2Params) -> Result<Bool, Argon2Error> []
+    todo("argon2-nv.phcstring.needs_rehash")

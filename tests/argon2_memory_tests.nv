@@ -1,0 +1,227 @@
+// argon2_memory_tests.nv — the memory bill, and every refusal around
+// it.
+//
+// This is the suite that measures the package's one big decision: the
+// working memory is the caller's, so the caller has to be told exactly
+// how much, and handing over too little has to be a refusal rather
+// than a hash computed with less.  A hash computed with less memory is
+// a different function under the same name, and nothing about the
+// 32 bytes it returns says so.
+//
+// RED ON PURPOSE: every body is a `todo()`.  Run with `--isolate`.
+
+use std.test
+use std.bytes
+use argon2
+
+@test
+fn test_the_two_recommended_presets_are_the_rfc_s_two() [io]
+    // RFC 9106 §4 offers exactly two, and these are them.  A caller
+    // who takes a preset should be able to read the numbers back and
+    // recognise the paragraph they came from.
+    test.case("FIRST RECOMMENDED: one pass over 2 GiB, four lanes")
+    let hi = argon2.rfc9106_high_memory()
+    test.assert_eq(hi.memory_kib, 2097152)
+    test.assert_eq(hi.time_cost, 1)
+    test.assert_eq(hi.lanes, 4)
+    test.assert_eq(hi.tag_len, 32)
+
+    test.case("SECOND RECOMMENDED: three passes over 64 MiB, four lanes")
+    let lo = argon2.rfc9106_low_memory()
+    test.assert_eq(lo.memory_kib, 65536)
+    test.assert_eq(lo.time_cost, 3)
+    test.assert_eq(lo.lanes, 4)
+    test.assert_eq(lo.tag_len, 32)
+
+    test.case("both are the hybrid, at the current version")
+    test.assert(hi.kind == Argon2id)
+    test.assert(lo.kind == Argon2id)
+    test.assert(hi.version == Argon2V13)
+    test.assert(lo.version == Argon2V13)
+
+@test
+fn test_the_memory_bill_is_blocks_times_a_kibibyte() [io]
+    test.case("64 MiB over four lanes is 65536 blocks")
+    let lo = argon2.rfc9106_low_memory()
+    test.assert_eq(argon2.blocks(lo), 65536)
+    test.assert_eq(argon2.memory_bytes(lo), 65536 * 1024)
+
+    test.case("2 GiB over four lanes is 2097152 blocks")
+    let hi = argon2.rfc9106_high_memory()
+    test.assert_eq(argon2.blocks(hi), 2097152)
+    test.assert_eq(argon2.memory_bytes(hi), 2097152 * 1024)
+
+    test.case("and a block is a kibibyte")
+    test.assert_eq(argon2.ARGON2_BLOCK_BYTES, 1024)
+
+@test
+fn test_the_requested_memory_rounds_down_to_four_times_the_lanes() [io]
+    // RFC 9106 §3.2 rounds m down to a multiple of 4 × lanes so that
+    // every lane holds four slices of the same size.  A caller that
+    // asked for 65535 KiB gets 65520 blocks, and `memory_bytes` says
+    // so before the buffer is allocated rather than after.
+    test.case("65535 KiB over four lanes rounds to 65520 blocks")
+    match argon2.params(Argon2id, 65535, 3, 4, 32)
+        Err(_) => test.fail("65535 KiB is well above the 8 × lanes floor")
+        Ok(p)  =>
+            test.assert_eq(argon2.blocks(p), 65520)
+            test.assert_eq(argon2.memory_bytes(p), 65520 * 1024)
+
+    test.case("a request that is already a multiple rounds to itself")
+    match argon2.params(Argon2id, 32, 3, 4, 32)
+        Err(_) => test.fail("32 KiB over four lanes is the RFC's own vector setting")
+        Ok(p)  => test.assert_eq(argon2.blocks(p), 32)
+
+@test
+fn test_a_buffer_smaller_than_the_bill_is_refused_not_used() [io]
+    // The refusal the whole design exists for.  A caller that handed
+    // over one block less than the parameters demand must not receive
+    // a tag: it would be a tag no other implementation reproduces.
+    test.case("one block short is Argon2MemoryBufferTooSmall")
+    match argon2.params(Argon2id, 32, 3, 4, 32)
+        Err(_) => test.fail("32 KiB over four lanes is legal")
+        Ok(p)  =>
+            match argon2.hash_into(p, bytes.from_str("password"), bytes.from_str("somesalt12345678"),
+                                   bytes.zeros(31 * 1024), bytes.zeros(32))
+                Ok(_)  => test.fail("Argon2 with less memory is a different function")
+                Err(e) =>
+                    match e
+                        Argon2MemoryBufferTooSmall(got, want) =>
+                            test.assert_eq(got, 31 * 1024)
+                            test.assert_eq(want, 32 * 1024)
+                        _                                     => test.fail("the refusal names the working buffer")
+
+    test.case("a larger buffer is fine — the rule is a floor")
+    match argon2.params(Argon2id, 32, 3, 4, 32)
+        Err(_) => test.fail("32 KiB over four lanes is legal")
+        Ok(p)  =>
+            match argon2.hash_into(p, bytes.from_str("password"), bytes.from_str("somesalt12345678"),
+                                   bytes.zeros(64 * 1024), bytes.zeros(32))
+                Err(_)  => test.fail("a working buffer may be larger than the bill")
+                Ok(tag) =>
+                    test.assert_eq_str(bytes.to_hex(tag),
+                        "cd342db86d5658c8e3267ba1c32c14f66bd95c49ca2c842dbff0e298d37817c9")
+
+@test
+fn test_every_parameter_range_the_rfc_imposes_is_checked() [io]
+    test.case("memory below 8 × lanes is refused with the floor")
+    match argon2.params(Argon2id, 16, 3, 4, 32)
+        Ok(_)  => test.fail("four lanes need at least 32 KiB")
+        Err(e) =>
+            match e
+                Argon2MemoryTooSmall(got, least) =>
+                    test.assert_eq(got, 16)
+                    test.assert_eq(least, 32)
+                _                                => test.fail("the refusal names the memory")
+
+    test.case("zero passes is refused")
+    match argon2.params(Argon2id, 65536, 0, 4, 32)
+        Ok(_)  => test.fail("zero passes is not a cheaper Argon2")
+        Err(e) =>
+            match e
+                Argon2TimeCostTooSmall(got) => test.assert_eq(got, 0)
+                _                           => test.fail("the refusal names the time cost")
+
+    test.case("zero lanes is refused")
+    match argon2.params(Argon2id, 65536, 3, 0, 32)
+        Ok(_)  => test.fail("Argon2 has at least one lane")
+        Err(e) =>
+            match e
+                Argon2LanesOutOfRange(got) => test.assert_eq(got, 0)
+                _                          => test.fail("the refusal names the lanes")
+
+    test.case("a tag under four bytes is refused")
+    match argon2.params(Argon2id, 65536, 3, 4, 3)
+        Ok(_)  => test.fail("RFC 9106 §3.1 puts the floor at four bytes")
+        Err(e) =>
+            match e
+                Argon2TagTooShort(got, least) =>
+                    test.assert_eq(got, 3)
+                    test.assert_eq(least, 4)
+                _                             => test.fail("the refusal names the tag length")
+
+    test.case("the smallest legal parameter set is legal")
+    match argon2.params(Argon2id, 8, 1, 1, 4)
+        Err(_) => test.fail("8 KiB, one pass, one lane, a four-byte tag is the floor in every dimension")
+        Ok(p)  => test.assert_eq(argon2.memory_bytes(p), 8 * 1024)
+
+@test
+fn test_a_salt_too_short_to_be_unique_is_refused() [io]
+    // A salt exists to make two identical passwords hash differently.
+    // Seven bytes is short enough to repeat across a user table, so
+    // RFC 9106 §3.1 puts the floor at eight and this refuses rather
+    // than padding.
+    test.case("seven bytes of salt is Argon2SaltTooShort")
+    match argon2.params(Argon2id, 32, 3, 4, 32)
+        Err(_) => test.fail("32 KiB over four lanes is legal")
+        Ok(p)  =>
+            match argon2.hash_into(p, bytes.from_str("password"), bytes.from_str("1234567"),
+                                   bytes.zeros(32 * 1024), bytes.zeros(32))
+                Ok(_)  => test.fail("a seven-byte salt is not a salt")
+                Err(e) =>
+                    match e
+                        Argon2SaltTooShort(got, least) =>
+                            test.assert_eq(got, 7)
+                            test.assert_eq(least, 8)
+                        _                              => test.fail("the refusal names the salt")
+
+    test.case("and the two published salt constants are the RFC's")
+    test.assert_eq(argon2.ARGON2_SALT_BYTES_LEAST, 8)
+    test.assert_eq(argon2.ARGON2_SALT_BYTES_RECOMMENDED, 16)
+    test.assert_eq(argon2.ARGON2_TAG_BYTES_LEAST, 4)
+    test.assert_eq(argon2.ARGON2_TAG_BYTES_RECOMMENDED, 32)
+
+@test
+fn test_an_output_buffer_is_exactly_the_tag_length() [io]
+    test.case("a 16-byte buffer under 32-byte parameters is refused")
+    match argon2.params(Argon2id, 32, 3, 4, 32)
+        Err(_) => test.fail("32 KiB over four lanes is legal")
+        Ok(p)  =>
+            match argon2.hash_into(p, bytes.from_str("password"), bytes.from_str("somesalt12345678"),
+                                   bytes.zeros(32 * 1024), bytes.zeros(16))
+                Ok(_)  => test.fail("half a tag is not a shorter tag")
+                Err(e) =>
+                    match e
+                        Argon2TagBufferWrong(got, want) =>
+                            test.assert_eq(got, 16)
+                            test.assert_eq(want, 32)
+                        _                               => test.fail("the refusal names the output buffer")
+
+@test
+fn test_the_older_version_is_reachable_for_the_one_caller_that_needs_it() [io]
+    // A tag made under version 0x10 does not verify under 0x13, so an
+    // old stored hash needs the parameters it was made with — which is
+    // the only reason `with_version` exists and the only caller it
+    // has.  Nothing that is choosing parameters for a new password
+    // should ever reach it.
+    test.case("with_version changes the version and nothing else")
+    match argon2.params(Argon2id, 32, 3, 4, 32)
+        Err(_) => test.fail("32 KiB over four lanes is legal")
+        Ok(p)  =>
+            let old = argon2.with_version(p, Argon2V10)
+            test.assert(old.version == Argon2V10)
+            test.assert(old.kind == p.kind)
+            test.assert_eq(old.memory_kib, p.memory_kib)
+            test.assert_eq(old.time_cost, p.time_cost)
+            test.assert_eq(old.lanes, p.lanes)
+            test.assert_eq(old.tag_len, p.tag_len)
+
+            test.case("and the memory bill does not depend on the version")
+            test.assert_eq(argon2.memory_bytes(old), argon2.memory_bytes(p))
+
+@test
+fn test_the_variant_names_are_the_phc_spellings() [io]
+    test.case("the three variants spell themselves the way a PHC string does")
+    test.assert_eq_str(argon2.kind_name(Argon2d), "argon2d")
+    test.assert_eq_str(argon2.kind_name(Argon2i), "argon2i")
+    test.assert_eq_str(argon2.kind_name(Argon2id), "argon2id")
+
+    test.case("and the reading is the inverse")
+    test.assert(argon2.kind_named("argon2id") == Some(Argon2id))
+    test.assert(argon2.kind_named("argon2i") == Some(Argon2i))
+    test.assert(argon2.kind_named("argon2d") == Some(Argon2d))
+
+    test.case("anything else is None, not a guess")
+    test.assert(argon2.kind_named("argon2") == None)
+    test.assert(argon2.kind_named("bcrypt") == None)
+    test.assert(argon2.kind_named("") == None)

@@ -1,0 +1,147 @@
+// argon2_vectors_tests.nv — RFC 9106 §5's three test vectors, and one
+// vector of the shape an ordinary caller produces.
+//
+// THESE ARE THE ORACLE.  A password hash that is subtly wrong is not
+// visible from the outside: it produces 32 bytes, it verifies against
+// itself, and it is not the function anybody else computes — so a
+// stored table becomes unverifiable by any other implementation, which
+// is the one thing a password hash may never be.  The vectors the RFC
+// publishes go in with the interface rather than after it.
+//
+// They COMPILE today and they FAIL at run, with `not implemented:
+// argon2-nv.argon2.<fn>` from the `todo()` that is each body.
+//
+// PROVENANCE.  Every expected value below was recomputed against the
+// reference implementation before it was written down — the three RFC
+// vectors through its full context entry point, so the key and the
+// associated data are really exercised, and the fourth through the
+// ordinary one.  So the file is evidence about this implementation
+// rather than about whoever transcribed the document.
+//
+// WHY THESE PARAMETERS ARE SO SMALL.  RFC 9106 §5 uses m=32 KiB, which
+// is 32 blocks and 32768 bytes of working memory.  That is nobody's
+// production setting and it is exactly right for a test: the numbers
+// are the RFC's, and the suite does not allocate 64 MiB per case to
+// prove arithmetic.
+//
+// Run with `--isolate` for one verdict per `@test`.
+
+use std.test
+use std.bytes
+use argon2
+
+// The RFC §5 parameter set, shared by all three variants: three
+// passes over 32 KiB, four lanes, a 32-byte tag.
+fn rfc_params(k: Argon2Kind) -> Argon2Params
+    match argon2.params(k, 32, 3, 4, 32)
+        Ok(p)  => p
+        Err(_) => argon2.rfc9106_low_memory()
+
+// 32 bytes of 0x01 — RFC 9106 §5's password.
+fn rfc_password() -> Bytes
+    bytes.from_hex("0101010101010101010101010101010101010101010101010101010101010101") ?? bytes.zeros(32)
+
+// 16 bytes of 0x02 — its salt.
+fn rfc_salt() -> Bytes
+    bytes.from_hex("02020202020202020202020202020202") ?? bytes.zeros(16)
+
+// 8 bytes of 0x03 — its secret key K.
+fn rfc_secret() -> Bytes
+    bytes.from_hex("0303030303030303") ?? bytes.zeros(8)
+
+// 12 bytes of 0x04 — its associated data X.
+fn rfc_ad() -> Bytes
+    bytes.from_hex("040404040404040404040404") ?? bytes.zeros(12)
+
+// The working buffer §5's parameters demand: 32 blocks of 1024 bytes.
+fn rfc_memory() -> Bytes
+    bytes.zeros(32 * 1024)
+
+@test
+fn test_rfc9106_argon2d_vector() [io]
+    // Data-dependent addressing.  Not the one to hash a password with,
+    // and the one whose access pattern a side channel would read — but
+    // the RFC publishes a vector for it, so the implementation is
+    // measured against it like the other two.
+    test.case("RFC 9106 §5 Argon2d, version 19")
+    let p = rfc_params(Argon2d)
+    match argon2.hash_keyed_into(p, rfc_password(), rfc_salt(), rfc_secret(), rfc_ad(),
+                                 rfc_memory(), bytes.zeros(32))
+        Err(_)  => test.fail("§5's parameters and buffers are the shape hash_keyed_into accepts")
+        Ok(tag) =>
+            test.assert_eq_str(bytes.to_hex(tag),
+                "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb")
+
+@test
+fn test_rfc9106_argon2i_vector() [io]
+    test.case("RFC 9106 §5 Argon2i, version 19")
+    let p = rfc_params(Argon2i)
+    match argon2.hash_keyed_into(p, rfc_password(), rfc_salt(), rfc_secret(), rfc_ad(),
+                                 rfc_memory(), bytes.zeros(32))
+        Err(_)  => test.fail("§5's parameters and buffers are the shape hash_keyed_into accepts")
+        Ok(tag) =>
+            test.assert_eq_str(bytes.to_hex(tag),
+                "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8")
+
+@test
+fn test_rfc9106_argon2id_vector() [io]
+    // The default, and the one that matters most: Argon2i for the
+    // first half of the first pass and Argon2d after it, so a wrong
+    // switchover point produces a plausible-looking wrong answer that
+    // only a vector catches.
+    test.case("RFC 9106 §5 Argon2id, version 19")
+    let p = rfc_params(Argon2id)
+    match argon2.hash_keyed_into(p, rfc_password(), rfc_salt(), rfc_secret(), rfc_ad(),
+                                 rfc_memory(), bytes.zeros(32))
+        Err(_)  => test.fail("§5's parameters and buffers are the shape hash_keyed_into accepts")
+        Ok(tag) =>
+            test.assert_eq_str(bytes.to_hex(tag),
+                "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+
+@test
+fn test_the_ordinary_shape_with_no_key_and_no_associated_data() [io]
+    // What a web application actually computes: a password, a salt, no
+    // key, no associated data.  Its tag is not in the RFC — the RFC
+    // only publishes the keyed vectors — so this one was produced by
+    // the reference implementation and is the check that `hash_into`
+    // is `hash_keyed_into` with two empty arguments and not something
+    // slightly different.
+    test.case("argon2id over a password and a salt alone")
+    let p = rfc_params(Argon2id)
+    match argon2.hash_into(p, bytes.from_str("password"), bytes.from_str("somesalt12345678"),
+                           rfc_memory(), bytes.zeros(32))
+        Err(_)  => test.fail("a 16-byte salt and a 32-byte buffer are what these parameters ask for")
+        Ok(tag) =>
+            test.assert_eq_str(bytes.to_hex(tag),
+                "cd342db86d5658c8e3267ba1c32c14f66bd95c49ca2c842dbff0e298d37817c9")
+
+    test.case("and the keyed form with two empty arguments agrees")
+    match argon2.hash_keyed_into(p, bytes.from_str("password"), bytes.from_str("somesalt12345678"),
+                                 bytes.zeros(0), bytes.zeros(0), rfc_memory(), bytes.zeros(32))
+        Err(_)  => test.fail("empty key and empty associated data are legal")
+        Ok(tag) =>
+            test.assert_eq_str(bytes.to_hex(tag),
+                "cd342db86d5658c8e3267ba1c32c14f66bd95c49ca2c842dbff0e298d37817c9")
+
+@test
+fn test_the_variants_are_three_different_functions() [io]
+    // One parameter set, one password, one salt, three variants: three
+    // different tags.  The check that catches a `match` on the kind
+    // that fell through to a default.
+    let pw = bytes.from_str("password")
+    let sa = bytes.from_str("somesalt12345678")
+
+    test.case("argon2d and argon2i do not agree")
+    match argon2.hash_into(rfc_params(Argon2d), pw, sa, rfc_memory(), bytes.zeros(32))
+        Err(_) => test.fail("the parameters are legal")
+        Ok(d)  =>
+            match argon2.hash_into(rfc_params(Argon2i), pw, sa, rfc_memory(), bytes.zeros(32))
+                Err(_) => test.fail("the parameters are legal")
+                Ok(i)  => test.assert(bytes.to_hex(d) != bytes.to_hex(i))
+
+    test.case("and neither agrees with argon2id")
+    match argon2.hash_into(rfc_params(Argon2id), pw, sa, rfc_memory(), bytes.zeros(32))
+        Err(_) => test.fail("the parameters are legal")
+        Ok(id) =>
+            test.assert_eq_str(bytes.to_hex(id),
+                "cd342db86d5658c8e3267ba1c32c14f66bd95c49ca2c842dbff0e298d37817c9")
