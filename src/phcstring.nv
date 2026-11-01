@@ -1,9 +1,6 @@
 // phcstring.nv — the one line that goes in the database column, and
 // the verification that reads it back.
 //
-// Every body is a `todo()`.  The signatures and the effect rows are
-// the design and the compiler checks them as claims.
-//
 // THE FORMAT.  The PHC string format is what every Argon2
 // implementation writes, and it looks like this:
 //
@@ -30,6 +27,155 @@
 // padded.  The difference is a suffix and the codec below owns it;
 // a caller never sees either spelling, which is the reason `encode`
 // and `decode` are functions rather than a documented recipe.
+
+use std.bytes
+use std.str
+use argon2
+use digest
+
+// ── Internals ────────────────────────────────────────────────────────
+
+// The version as the number a `v=` field carries.
+fn version_number(v: Argon2Version) -> Int
+    match v
+        Argon2V10 => 16
+        Argon2V13 => 19
+
+// The bytes as the base64 of RFC 4648 section 4 with the padding
+// removed, which is the alphabet and the spelling the PHC format uses.
+fn b64_unpadded(b: Bytes) -> Str
+    var s = bytes.to_base64(b)
+    while str.ends_with(s, "=")
+        s = str.slice(s, 0, str.len(s) - 1)
+    s
+
+// The line `encode` writes, the arguments checked.
+fn spell(p: Argon2Params, salt: Bytes, tag: Bytes) -> Str
+    "\$" + argon2.kind_name(p.kind) + "\$v=" + str.from_int(version_number(p.version))
+        + "\$m=" + str.from_int(p.memory_kib) + ",t=" + str.from_int(p.time_cost)
+        + ",p=" + str.from_int(p.lanes) + "\$" + b64_unpadded(salt) + "\$" + b64_unpadded(tag)
+
+// The base64 field `text`, which starts at byte `at` of the line, as
+// bytes.  The padding is absent in the format, so a field that carries
+// any is refused rather than accepted.
+fn b64_read(text: Str, at: Int) -> Result<Bytes, Argon2Error>
+    let n = str.len(text)
+    if n == 0 or n % 4 == 1 or str.contains(text, "=")
+        Err(Argon2BadEncoding(at))
+    else
+        let pad = (4 - n % 4) % 4
+        match bytes.from_base64(text + str.repeat("=", pad))
+            Some(b) => Ok(b)
+            None    => Err(Argon2BadEncoding(at))
+
+// A decimal number of one to ten digits and nothing else.
+fn digits(text: Str) -> ?Int
+    let n = str.len(text)
+    var ok = n >= 1 and n <= 10
+    for i in 0..n
+        let c = str.byte_at_or(text, i, 0)
+        if c < 48 or c > 57
+            ok = false
+    if ok
+        str.to_int(text)
+    else
+        None
+
+// The number after `key=` in `field`, or `None` when the field is not
+// that.
+fn keyed_number(field: Str, key: Str) -> ?Int
+    if str.starts_with(field, key + "=")
+        digits(str.slice(field, str.len(key) + 1, str.len(field)))
+    else
+        None
+
+// The byte offset at which field `index` of the `$`-split line begins.
+fn field_offset(fields: [Str], index: Int) -> Int
+    var at = 0
+    for i in 0..index
+        at = at + str.len(fields[i]) + 1
+    at
+
+// The version a `v=` field names.
+fn read_version(field: Str, at: Int) -> Result<Argon2Version, Argon2Error>
+    match keyed_number(field, "v")
+        None     => Err(Argon2BadEncoding(at))
+        Some(16) => Ok(Argon2V10)
+        Some(19) => Ok(Argon2V13)
+        Some(n)  => Err(Argon2UnknownVersion(n))
+
+// Parameters, salt and tag out of the fields after the version.
+fn read_rest(kind: Argon2Kind, version: Argon2Version, fields: [Str],
+             first: Int) -> Result<Argon2Phc, Argon2Error>
+    let cost = str.split(fields[first], ",")
+    if list.len(cost) != 3
+        Err(Argon2BadEncoding(field_offset(fields, first)))
+    else
+        match keyed_number(cost[0], "m")
+            None    => Err(Argon2BadEncoding(field_offset(fields, first)))
+            Some(m) => read_tail(kind, version, m, cost, fields, first)
+
+// The time and lane fields, the salt and the tag.
+fn read_tail(kind: Argon2Kind, version: Argon2Version, m: Int, cost: [Str], fields: [Str],
+             first: Int) -> Result<Argon2Phc, Argon2Error>
+    match keyed_number(cost[1], "t")
+        None    => Err(Argon2BadEncoding(field_offset(fields, first)))
+        Some(t) =>
+            match keyed_number(cost[2], "p")
+                None        => Err(Argon2BadEncoding(field_offset(fields, first)))
+                Some(lanes) => read_blobs(kind, version, m, t, lanes, fields, first)
+
+// The salt and the tag, and the parameter set they complete.
+fn read_blobs(kind: Argon2Kind, version: Argon2Version, m: Int, t: Int, lanes: Int, fields: [Str],
+              first: Int) -> Result<Argon2Phc, Argon2Error>
+    match b64_read(fields[first + 1], field_offset(fields, first + 1))
+        Err(e)   => Err(e)
+        Ok(salt) =>
+            match b64_read(fields[first + 2], field_offset(fields, first + 2))
+                Err(e)  => Err(e)
+                Ok(tag) => assemble(kind, version, m, t, lanes, salt, tag)
+
+// The checked parameter set around a salt and a tag.
+fn assemble(kind: Argon2Kind, version: Argon2Version, m: Int, t: Int, lanes: Int, salt: Bytes,
+            tag: Bytes) -> Result<Argon2Phc, Argon2Error>
+    match argon2.params(kind, m, t, lanes, bytes.len(tag))
+        Err(e) => Err(e)
+        Ok(p)  =>
+            if bytes.len(salt) < argon2.ARGON2_SALT_BYTES_LEAST
+                Err(Argon2SaltTooShort(bytes.len(salt), argon2.ARGON2_SALT_BYTES_LEAST))
+            else
+                Ok(Argon2Phc { params: argon2.with_version(p, version), salt: salt, tag: tag })
+
+// The line read into its parts.
+fn read_hash(encoded: Str) -> Result<Argon2Phc, Argon2Error>
+    let fields = str.split(encoded, "\$")
+    let n = list.len(fields)
+    if not str.starts_with(encoded, "\$") or n < 5
+        Err(Argon2BadEncoding(0))
+    else
+        match argon2.kind_named(fields[1])
+            None       => Err(Argon2UnknownVariant)
+            Some(kind) => read_after_variant(kind, fields)
+
+// What follows a variant that is known: the version, when the line has
+// one, and then the rest.
+fn read_after_variant(kind: Argon2Kind, fields: [Str]) -> Result<Argon2Phc, Argon2Error>
+    let n = list.len(fields)
+    if n == 5
+        read_rest(kind, Argon2V10, fields, 2)
+    elif n == 6
+        match read_version(fields[2], field_offset(fields, 2))
+            Err(e) => Err(e)
+            Ok(v)  => read_rest(kind, v, fields, 3)
+    else
+        Err(Argon2BadEncoding(field_offset(fields, n - 1)))
+
+// Whether `have` is weaker than `want` in any dimension, or an older
+// version, or another variant.
+fn weaker(have: Argon2Params, want: Argon2Params) -> Bool
+    have.kind != want.kind or version_number(have.version) < version_number(want.version)
+        or have.memory_kib < want.memory_kib or have.time_cost < want.time_cost
+        or have.lanes < want.lanes or have.tag_len < want.tag_len
 
 // A decoded PHC string: everything needed to verify a password against
 // it, and nothing else.
@@ -69,7 +215,15 @@ pub struct Argon2Phc
 //         Err(_) => println("refused")
 // ```
 pub fn encode(p: Argon2Params, salt: Bytes, tag: Bytes) -> Result<Str, Argon2Error> []
-    todo("argon2-nv.phcstring.encode")
+    match argon2.params(p.kind, p.memory_kib, p.time_cost, p.lanes, p.tag_len)
+        Err(e) => Err(e)
+        Ok(_)  =>
+            if bytes.len(salt) < argon2.ARGON2_SALT_BYTES_LEAST
+                Err(Argon2SaltTooShort(bytes.len(salt), argon2.ARGON2_SALT_BYTES_LEAST))
+            elif bytes.len(tag) != p.tag_len
+                Err(Argon2TagBufferWrong(bytes.len(tag), p.tag_len))
+            else
+                Ok(spell(p, salt, tag))
 
 // Read a PHC string back into parameters, salt and tag.
 //
@@ -89,7 +243,7 @@ pub fn encode(p: Argon2Params, salt: Bytes, tag: Bytes) -> Result<Str, Argon2Err
 //         Err(_) => println("refused")
 // ```
 pub fn decode(encoded: Str) -> Result<Argon2Phc, Argon2Error> []
-    todo("argon2-nv.phcstring.decode")
+    read_hash(encoded)
 
 // How many bytes of working memory this encoded hash demands.
 //
@@ -116,7 +270,9 @@ pub fn decode(encoded: Str) -> Result<Argon2Phc, Argon2Error> []
 //         Err(_) => println("refused")
 // ```
 pub fn memory_bytes_for(encoded: Str) -> Result<Int, Argon2Error> []
-    todo("argon2-nv.phcstring.memory_bytes_for")
+    match read_hash(encoded)
+        Err(e) => Err(e)
+        Ok(h)  => Ok(argon2.memory_bytes(h.params))
 
 // Does `password` produce the tag this encoded hash carries?
 //
@@ -150,8 +306,8 @@ pub fn memory_bytes_for(encoded: Str) -> Result<Int, Argon2Error> []
 //                 Ok(ok) => println("${ok}")
 //                 Err(_) => println("unreadable")
 // ```
-pub fn verify(encoded: Str, password: Bytes, memory: Bytes) -> Result<Bool, Argon2Error> []
-    todo("argon2-nv.phcstring.verify")
+pub fn verify(encoded: Str, password: Bytes, var memory: Bytes) -> Result<Bool, Argon2Error> []
+    verify_keyed(encoded, password, bytes.zeros(0), bytes.zeros(0), var memory)
 
 // The same, for a hash made with `argon2.hash_keyed_into`.
 //
@@ -161,8 +317,14 @@ pub fn verify(encoded: Str, password: Bytes, memory: Bytes) -> Result<Bool, Argo
 // this package: the string in the database is not enough, on purpose,
 // which is the whole value of K.
 pub fn verify_keyed(encoded: Str, password: Bytes, secret: Bytes, ad: Bytes,
-                    memory: Bytes) -> Result<Bool, Argon2Error> []
-    todo("argon2-nv.phcstring.verify_keyed")
+                    var memory: Bytes) -> Result<Bool, Argon2Error> []
+    match read_hash(encoded)
+        Err(e) => Err(e)
+        Ok(h)  =>
+            match argon2.hash_keyed_into(h.params, password, h.salt, secret, ad, var memory,
+                                         bytes.zeros(h.params.tag_len))
+                Err(e) => Err(e)
+                Ok(t)  => Ok(digest.ct_eq(t, h.tag))
 
 // Should this stored hash be replaced next time the password is known?
 //
@@ -187,4 +349,6 @@ pub fn verify_keyed(encoded: Str, password: Bytes, secret: Bytes, ad: Bytes,
 //         Err(_) => println("unreadable")
 // ```
 pub fn needs_rehash(encoded: Str, want: Argon2Params) -> Result<Bool, Argon2Error> []
-    todo("argon2-nv.phcstring.needs_rehash")
+    match read_hash(encoded)
+        Err(e) => Err(e)
+        Ok(h)  => Ok(weaker(h.params, want))
