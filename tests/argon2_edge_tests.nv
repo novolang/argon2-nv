@@ -1,0 +1,302 @@
+// argon2_edge_tests.nv — a second oracle, the PHC reader's refusals, and
+// the parameter limits.
+//
+// The expected tags below come from a reference written from RFC 9106
+// (in Python, over `hashlib.blake2b`) that first reproduced the RFC's
+// three published vectors.  They cover what those vectors do not: one
+// lane and two, the older version 0x10, memory that is not a multiple of
+// four times the lanes, segments longer than the 128 words of one address
+// block, a tag past 64 bytes (the H' chain), a key and associated data
+// with one lane, and an empty password.
+
+use std.bytes
+use std.test
+use argon2
+use phcstring
+
+fn text(s: Str) -> Bytes
+    bytes.from_str(s)
+
+fn hexb(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+// The tag as hex, or the refusal's message.
+fn tag_of(p: Argon2Params, pw: Bytes, salt: Bytes, secret: Bytes, ad: Bytes) -> Str
+    match argon2.hash_keyed_into(p, pw, salt, secret, ad, bytes.zeros(argon2.memory_bytes(p)),
+                                 bytes.zeros(p.tag_len))
+        Ok(t)  => bytes.to_hex(t)
+        Err(e) => e.message()
+
+fn params_of(k: Argon2Kind, m: Int, t: Int, lanes: Int, tag: Int) -> Argon2Params
+    match argon2.params(k, m, t, lanes, tag)
+        Ok(p)  => p
+        Err(_) => argon2.rfc9106_low_memory()
+
+fn refusal(r: Result<Bool, Argon2Error>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+fn read_refusal(s: Str) -> Str
+    match phcstring.decode(s)
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+const V10_ROW: Str = "\$argon2d\$v=16\$m=24,t=2,p=2\$YWJjZGVmZ2g\$kxO1pACtdBgipXbLWNF1KT5/oeNiwVntwoD+KsUioLI"
+
+const KEYED_ROW: Str = "\$argon2id\$v=19\$m=512,t=3,p=1\$MDEyMzQ1Njc4OWFiY2RlZg\$haHVcggnNJWSuykVrz1+ipmXf6ND7RePMj6c4/ZDxd8"
+
+@test
+fn test_reference_vectors_beyond_the_rfc() [io]
+    test.case("Argon2i, one lane, 256 blocks a segment: the address block is regenerated at index 128")
+    test.assert_eq(tag_of(params_of(Argon2i, 1024, 2, 1, 32), text("hunter2"), text("0123456789abcdef"),
+                          bytes.zeros(0), bytes.zeros(0)),
+        "78a9a43c6021e58acaefdb03e7cb337c480793517516a97aae8675d472751305")
+
+    test.case("Argon2id, two lanes, a 16-byte tag")
+    test.assert_eq(tag_of(params_of(Argon2id, 64, 2, 2, 16), text("pass"), text("saltsaltsalt"),
+                          bytes.zeros(0), bytes.zeros(0)),
+        "58e7e147fa32ee6bf914d918b028c93f")
+
+    test.case("Argon2d at version 0x10, where later passes overwrite rather than XOR")
+    let old = argon2.with_version(params_of(Argon2d, 24, 2, 2, 32), Argon2V10)
+    test.assert_eq(tag_of(old, hexb("00ff00ff00ff00ff00ff00ff00ff00ff"), text("abcdefgh"),
+                          bytes.zeros(0), bytes.zeros(0)),
+        "9313b5a400ad741822a576cb58d175293e7fa1e362c159edc280fe2ac522a0b2")
+
+    test.case("a 100-byte tag: H' chains BLAKE2b past 64 bytes")
+    test.assert_eq(tag_of(params_of(Argon2id, 16, 1, 1, 100), text("p"), text("saltsalt"),
+                          bytes.zeros(0), bytes.zeros(0)),
+        "4e1caf0d5d88820d61e0a0cd4729f0bf6313495e90b3c1af193b2831e1cc216d1de8864a00ceea149a1e404efb59001640edf9f7047ac421155a0f34d7760f42ead94a1e226b8f204edccb8614e0a7c768a3d3805878d0bf52145e0b0ada08e3f484be41")
+
+    test.case("memory 50 over three lanes rounds down to 48 blocks; Argon2i at version 0x10; a 70-byte password")
+    let odd = argon2.with_version(params_of(Argon2i, 50, 2, 3, 24), Argon2V10)
+    test.assert_eq(argon2.blocks(odd), 48)
+    test.assert_eq(tag_of(odd, text("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+                          text("yyyyyyyyyyyyyyyyyyyy"), bytes.zeros(0), bytes.zeros(0)),
+        "9c46f955bf173ef1da21b3075dd530ed833d653d301e7c57")
+
+    test.case("one lane with a key and associated data, three passes over 512 blocks")
+    test.assert_eq(tag_of(params_of(Argon2id, 512, 3, 1, 32), text("pw"), text("0123456789abcdef"),
+                          text("secretkey"), text("ad-data")),
+        "85a1d5720827349592bb2915af3d7e8a99977fa343ed178f323e9ce3f643c5df")
+
+    test.case("an empty password, four lanes and a 65-byte tag")
+    test.assert_eq(tag_of(params_of(Argon2d, 64, 1, 4, 65), bytes.zeros(0), text("0123456789abcdef"),
+                          bytes.zeros(0), bytes.zeros(0)),
+        "5e8b521c4d1ae9ce36a7b166806ff98b6481a2c38879712b37c320ef4bc01f4369c81cf060b51109d6fa118ad20cd621574f6ccf08db111d901a0755d455bcfd5a")
+
+@test
+fn test_every_refusal_reads_as_its_own_sentence() [io]
+    test.assert_eq(Argon2MemoryTooSmall(16, 32).message(),
+        "argon2: memory of 16 KiB is below the least of 32 KiB (8 per lane)")
+    test.assert_eq(Argon2TimeCostTooSmall(0).message(), "argon2: time cost 0 is below 1")
+    test.assert_eq(Argon2LanesOutOfRange(0).message(), "argon2: 0 lanes is outside 1 ..= 16777215")
+    test.assert_eq(Argon2TagTooShort(3, 4).message(), "argon2: tag length 3 is below the least of 4 bytes")
+    test.assert_eq(Argon2SaltTooShort(7, 8).message(), "argon2: salt of 7 bytes is below the least of 8 bytes")
+    test.assert_eq(Argon2MemoryBufferTooSmall(1, 2).message(),
+        "argon2: working buffer of 1 bytes is below the 2 the parameters need")
+    test.assert_eq(Argon2TagBufferWrong(16, 32).message(),
+        "argon2: output buffer of 16 bytes is not the tag length of 32")
+    test.assert_eq(Argon2ParameterTooLarge("time_cost", 9, 8).message(), "argon2: time_cost of 9 is above 8")
+    test.assert_eq(Argon2BadEncoding(4).message(), "argon2: the encoded hash is malformed at byte 4")
+    test.assert_eq(Argon2UnknownVariant.message(), "argon2: the encoded hash names an unknown variant")
+    test.assert_eq(Argon2UnknownVersion(17).message(),
+        "argon2: the encoded hash names version 17, which is neither 16 nor 19")
+
+fn params_refusal(k: Argon2Kind, m: Int, t: Int, lanes: Int, tag: Int) -> Str
+    match argon2.params(k, m, t, lanes, tag)
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+@test
+fn test_the_parameter_limits_are_the_four_byte_fields_they_are_hashed_into() [io]
+    test.case("lanes: 1 ..= 2^24 - 1")
+    test.assert_eq(params_refusal(Argon2id, 1024, 1, 16777216, 32),
+        "argon2: 16777216 lanes is outside 1 ..= 16777215")
+    test.assert_eq(params_refusal(Argon2id, 134217728, 1, 16777215, 32), "ok")
+
+    test.case("memory, time and tag stop at 2^32 - 1, because H0 hashes each into four bytes")
+    test.assert_eq(params_refusal(Argon2id, 4294967296, 1, 1, 32),
+        "argon2: memory_kib of 4294967296 is above 4294967295")
+    test.assert_eq(params_refusal(Argon2id, 4294967295, 1, 1, 32), "ok")
+    test.assert_eq(params_refusal(Argon2id, 1024, 4294967296, 1, 32),
+        "argon2: time_cost of 4294967296 is above 4294967295")
+    test.assert_eq(params_refusal(Argon2id, 1024, 1, 1, 4294967296),
+        "argon2: tag_len of 4294967296 is above 4294967295")
+
+    test.case("a parameter set written by hand is checked again before it is hashed")
+    let by_hand = Argon2Params { kind: Argon2id, version: Argon2V13, memory_kib: 64, time_cost: 1,
+                                 lanes: 0, tag_len: 32 }
+    match argon2.hash_into(by_hand, text("pw"), text("saltsalt"), bytes.zeros(65536), bytes.zeros(32))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq(e.message(), "argon2: 0 lanes is outside 1 ..= 16777215")
+
+    test.case("the kind and the version have only the spellings they have")
+    test.assert(argon2.kind_named("ARGON2ID") == None)
+
+@test
+fn test_a_version_10_row_round_trips_and_verifies() [io]
+    test.case("v=16 reads as the older version and writes back unchanged")
+    match phcstring.decode(V10_ROW)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            test.assert(h.params.version == Argon2V10)
+            test.assert(h.params.kind == Argon2d)
+            test.assert_eq(h.params.memory_kib, 24)
+            test.assert_eq(bytes.len(h.salt), 8)
+            match phcstring.encode(h.params, h.salt, h.tag)
+                Ok(again) => test.assert_eq(again, V10_ROW)
+                Err(_)    => test.assert(false)
+
+    test.case("it verifies the password it was made from, and not another")
+    var mem = bytes.zeros(24 * 1024)
+    test.assert_eq(refusal(phcstring.verify(V10_ROW, hexb("00ff00ff00ff00ff00ff00ff00ff00ff"), var mem)), "ok")
+    match phcstring.verify(V10_ROW, hexb("00ff00ff00ff00ff00ff00ff00ff00ff"), var mem)
+        Ok(b)  => test.assert(b)
+        Err(_) => test.assert(false)
+    match phcstring.verify(V10_ROW, text("not it"), var mem)
+        Ok(b)  => test.assert(not b)
+        Err(_) => test.assert(false)
+
+    test.case("a line with no v= field is the older version, which is how the original paper spelled it")
+    match phcstring.decode("\$argon2d\$m=24,t=2,p=2\$YWJjZGVmZ2g\$kxO1pACtdBgipXbLWNF1KT5/oeNiwVntwoD+KsUioLI")
+        Err(_) => test.assert(false)
+        Ok(h)  => test.assert(h.params.version == Argon2V10)
+
+@test
+fn test_a_keyed_row_verifies_only_with_its_key_and_data() [io]
+    var mem = bytes.zeros(512 * 1024)
+    test.case("the key and the data it was made with")
+    match phcstring.verify_keyed(KEYED_ROW, text("pw"), text("secretkey"), text("ad-data"), var mem)
+        Ok(b)  => test.assert(b)
+        Err(_) => test.assert(false)
+
+    test.case("the data alone changes the answer")
+    match phcstring.verify_keyed(KEYED_ROW, text("pw"), text("secretkey"), text("ad-datb"), var mem)
+        Ok(b)  => test.assert(not b)
+        Err(_) => test.assert(false)
+
+    test.case("the unkeyed check answers false, not an error")
+    match phcstring.verify(KEYED_ROW, text("pw"), var mem)
+        Ok(b)  => test.assert(not b)
+        Err(_) => test.assert(false)
+
+    test.case("a buffer that is too small is refused on the keyed path too")
+    var small = bytes.zeros(1024)
+    test.assert_eq(refusal(phcstring.verify_keyed(KEYED_ROW, text("pw"), text("secretkey"), text("ad-data"),
+                                                  var small)),
+        "argon2: working buffer of 1024 bytes is below the 524288 the parameters need")
+
+@test
+fn test_a_line_that_is_not_a_hash_is_refused_with_where() [io]
+    test.case("no leading dollar, or an empty line")
+    test.assert_eq(read_refusal(""), "argon2: the encoded hash is malformed at byte 0")
+    test.assert_eq(read_refusal("argon2id"), "argon2: the encoded hash is malformed at byte 0")
+
+    test.case("too few fields, and too many")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA"),
+        "argon2: the encoded hash is malformed at byte 10")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$AAAAAAAA\$extra"),
+        "argon2: the encoded hash is malformed at byte 60")
+
+    test.case("a version field that is not v=<digits>, and one that names a number nobody wrote")
+    test.assert_eq(read_refusal("\$argon2id\$x=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 10")
+    test.assert_eq(read_refusal("\$argon2id\$v=1x\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 10")
+    test.assert_eq(read_refusal("\$argon2id\$v=17\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash names version 17, which is neither 16 nor 19")
+
+    test.case("a cost field that is not m, t and p in order, or not digits")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 15")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$t=3,m=32,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 15")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,x=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 15")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,y=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 15")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=-32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 15")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32222222222,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 15")
+
+    test.case("a base64 field that is padded, empty, one character past a group, or not base64")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA==\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 28")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,p=4\$\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 28")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OAAAA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: the encoded hash is malformed at byte 28")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$!!!!"),
+        "argon2: the encoded hash is malformed at byte 51")
+
+    test.case("fields that read but name parameters Argon2 does not define")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=16,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: memory of 16 KiB is below the least of 32 KiB (8 per lane)")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,p=4\$YWJj\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: salt of 3 bytes is below the least of 8 bytes")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$AAAA"),
+        "argon2: tag length 3 is below the least of 4 bytes")
+    test.assert_eq(read_refusal("\$argon2id\$v=19\$m=4294967296,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"),
+        "argon2: memory_kib of 4294967296 is above 4294967295")
+
+    test.case("the memory demand and the verification fail on the same rows")
+    match phcstring.memory_bytes_for("nope")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq(e.message(), "argon2: the encoded hash is malformed at byte 0")
+
+@test
+fn test_encoding_refuses_a_salt_or_tag_that_does_not_fit() [io]
+    let p = params_of(Argon2id, 32, 3, 4, 32)
+    test.case("a salt under eight bytes")
+    match phcstring.encode(p, text("1234567"), bytes.zeros(32))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq(e.message(), "argon2: salt of 7 bytes is below the least of 8 bytes")
+
+    test.case("a tag that is not the parameters' length")
+    match phcstring.encode(p, text("12345678"), bytes.zeros(31))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq(e.message(), "argon2: output buffer of 31 bytes is not the tag length of 32")
+
+    test.case("parameters written by hand and out of range")
+    let by_hand = Argon2Params { kind: Argon2id, version: Argon2V13, memory_kib: 4, time_cost: 1,
+                                 lanes: 1, tag_len: 32 }
+    match phcstring.encode(by_hand, text("12345678"), bytes.zeros(32))
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert_eq(e.message(), "argon2: memory of 4 KiB is below the least of 8 KiB (8 per lane)")
+
+@test
+fn test_needs_rehash_compares_every_dimension() [io]
+    let row = "\$argon2id\$v=19\$m=32,t=3,p=4\$c29tZXNhbHQxMjM0NTY3OA\$zTQtuG1WWMjjJnuhwywU9mvZXEnKLIQtv/DimNN4F8k"
+    test.case("equal is not weaker")
+    test.assert_eq(rehash(row, params_of(Argon2id, 32, 3, 4, 32)), "no")
+
+    test.case("each of memory, passes, lanes and tag length")
+    test.assert_eq(rehash(row, params_of(Argon2id, 33, 3, 4, 32)), "yes")
+    test.assert_eq(rehash(row, params_of(Argon2id, 32, 4, 4, 32)), "yes")
+    test.assert_eq(rehash(row, params_of(Argon2id, 64, 3, 8, 32)), "yes")
+    test.assert_eq(rehash(row, params_of(Argon2id, 32, 3, 4, 33)), "yes")
+
+    test.case("a stronger row than the policy is left alone")
+    test.assert_eq(rehash(row, params_of(Argon2id, 32, 2, 1, 16)), "no")
+
+    test.case("another variant is a different policy")
+    test.assert_eq(rehash(row, params_of(Argon2i, 32, 3, 4, 32)), "yes")
+
+    test.case("the older version is replaced whatever the other fields say, and the newer is never weaker for it")
+    test.assert_eq(rehash(V10_ROW, params_of(Argon2d, 24, 2, 2, 32)), "yes")
+    test.assert_eq(rehash(row, argon2.with_version(params_of(Argon2id, 32, 3, 4, 32), Argon2V10)), "no")
+
+    test.case("an unreadable row is an error and not an answer")
+    test.assert_eq(rehash("nope", params_of(Argon2id, 32, 3, 4, 32)), "unreadable")
+
+fn rehash(row: Str, want: Argon2Params) -> Str
+    match phcstring.needs_rehash(row, want)
+        Ok(b)  =>
+            if b
+                "yes"
+            else
+                "no"
+        Err(_) => "unreadable"

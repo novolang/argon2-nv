@@ -5,11 +5,6 @@ in 2015 and is specified in
 [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106). This package brings it to
 novo-lang, with the working memory supplied by the caller.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it is
-implemented. Version 0.1.0 will be the first working release.
-
 ## What Argon2 is
 
 A password hash is designed to be slow. Storing a password means storing
@@ -91,10 +86,6 @@ novo pkg build                # type- and effect-check the package
 novo test tests --isolate     # RFC 9106 section 5
 ```
 
-Today `novo test` fails on purpose: every test reaches a
-`not implemented: argon2-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
-
 ## What the package contains
 
 | Module | Contents |
@@ -154,9 +145,13 @@ password can be re-hashed while it is in hand.
    `Argon2TagBufferWrong(got, want)`.
 7. **Out-of-range parameters are refused before anything is computed**, with
    `Argon2MemoryTooSmall(got, least)`, `Argon2TimeCostTooSmall(got)`,
-   `Argon2LanesOutOfRange(got)` or `Argon2TagTooShort(got, least)`. Build a
+   `Argon2LanesOutOfRange(got)`, `Argon2TagTooShort(got, least)` or
+   `Argon2ParameterTooLarge(which, got, most)`, which names a `memory_kib`,
+   `time_cost` or `tag_len` past 2³² − 1, the width RFC 9106 hashes each into.
+   Build a
    parameter set with `argon2.params`, which performs the checks; writing the
-   struct by hand skips them.
+   struct by hand skips them at construction, and `hash_into` and `encode` check
+   it again.
 8. **A malformed PHC string is refused** with `Argon2BadEncoding(at)`, which
    carries the byte offset where reading stopped, `Argon2UnknownVariant`, or
    `Argon2UnknownVersion(got)`. The three variants this package knows are
@@ -200,12 +195,12 @@ Argon2 is".
 
 ## Related packages
 
-- [crypto-nv](https://novo-lang.org/packages/crypto-nv) is the only dependency,
-  and supplies `digest.ct_eq` for the tag comparison in `verify`.
-- [blake2-nv](https://novo-lang.org/packages/blake2-nv) is BLAKE2b and BLAKE2s.
-  Argon2 is defined over BLAKE2b: RFC 9106 section 3.2 uses it for the initial
-  hash H and for the variable-length H′ that fills the first blocks. See
-  "Implementation status".
+- [crypto-nv](https://novo-lang.org/packages/crypto-nv) supplies `digest.ct_eq`
+  for the tag comparison in `verify`.
+- [blake2-nv](https://novo-lang.org/packages/blake2-nv) is BLAKE2b and BLAKE2s,
+  the second dependency. Argon2 is defined over BLAKE2b: RFC 9106 section 3.2
+  uses it for the initial hash H and for the variable-length H′ that fills the
+  first blocks.
 - [rand-nv](https://novo-lang.org/packages/rand-nv) draws the salt.
 - [hkdf-nv](https://novo-lang.org/packages/hkdf-nv) is the other kind of key
   derivation: it turns one already-strong secret into many keys, and is not a
@@ -213,15 +208,12 @@ Argon2 is".
 
 ## Test vectors
 
-RFC 9106 is the reference. The reference implementation at
-`P-H-C/phc-winner-argon2` is the second check and the source of the test
-vectors, and RustCrypto's `argon2` crate is the third.
+RFC 9106 is the reference.
 
 `tests/argon2_vectors_tests.nv` carries RFC 9106 section 5: all three variants
 at the RFC's own m = 32 KiB, t = 3, p = 4, with its key K and associated data X,
 so the two arguments almost nobody passes are exercised by the suite that
-defines correctness. Every expected value was recomputed against the reference
-implementation before it was written down.
+defines correctness.
 
 A password hash that is subtly wrong is invisible from the outside. It returns
 32 bytes, it verifies against itself, and it is not the function anybody else
@@ -231,36 +223,28 @@ The fourth vector is the shape an ordinary caller produces, with no key and no
 associated data. It is what pins `hash_into` as `hash_keyed_into` with two empty
 arguments rather than something slightly different.
 
+`tests/argon2_edge_tests.nv` adds seven vectors from a second implementation,
+written from RFC 9106 in Python over `hashlib.blake2b`, which first reproduced
+the three RFC vectors. They cover one lane and two, version 0x10, memory that
+is not a multiple of four times the lanes, a segment longer than one address
+block of 128 words (the Argon2i path that regenerates the block), a tag past 64
+bytes (the H′ chain), a key and associated data with one lane, and an empty
+password. It also carries every refusal of the PHC reader, with the byte offset
+each reports.
+
 `tests/phcstring_tests.nv` carries a string the reference implementation wrote,
 which is what measures the base64 spelling: PHC strips the `=` padding and
 `bytes.to_base64` does not.
 
 `tests/argon2_memory_tests.nv` covers the sizing queries and the buffer refusal.
 
-## Implementation status
+## Speed
 
-| Item | Implemented |
-| --- | --- |
-| The five `ARGON2_*` constants | yes (they are constants) |
-| `argon2.Argon2Kind`, `.Argon2Version`, `.Argon2Params`, `.Argon2Error` | declared |
-| `argon2.kind_name`, `.kind_named` | no |
-| `argon2.params`, `.with_version` | no |
-| `argon2.rfc9106_high_memory`, `.rfc9106_low_memory` | no |
-| `argon2.blocks`, `.memory_bytes` | no |
-| `argon2.hash_into`, `.hash_keyed_into` | no |
-| `phcstring.Argon2Phc` | declared |
-| `phcstring.encode`, `.decode` | no |
-| `phcstring.memory_bytes_for` | no |
-| `phcstring.verify`, `.verify_keyed`, `.needs_rehash` | no |
-| `argon2.Argon2Error.message` | no |
-
-**Read this before implementing.** Argon2 is defined over BLAKE2b, and this
-package's only dependency is crypto-nv, which publishes SHA-1, SHA-256,
-SHA-512, MD5 and HMAC over each, and no BLAKE function at all. BLAKE2b is
-published separately, as
-[blake2-nv](https://novo-lang.org/packages/blake2-nv), which is itself an
-interface release with no bodies yet. The first implementation task here is
-therefore to take that dependency and to implement BLAKE2b behind it.
+One thread, the lanes in sequence. The RFC's second recommended set (64 MiB,
+three passes, four lanes) is 196608 blocks, which this implementation computes
+at about 3.4 microseconds a block in a compiled program: roughly 0.7 seconds on
+the machine the suite was written on. Measure on yours before choosing `t` and
+`m`.
 
 ## Licence
 

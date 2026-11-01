@@ -8,9 +8,6 @@
 // is the one thing a password hash may never be.  The vectors the RFC
 // publishes go in with the interface rather than after it.
 //
-// They COMPILE today and they FAIL at run, with `not implemented:
-// argon2-nv.argon2.<fn>` from the `todo()` that is each body.
-//
 // PROVENANCE.  Every expected value below was recomputed against the
 // reference implementation before it was written down — the three RFC
 // vectors through its full context entry point, so the key and the

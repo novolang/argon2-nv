@@ -7,8 +7,6 @@
 // than a hash computed with less.  A hash computed with less memory is
 // a different function under the same name, and nothing about the
 // 32 bytes it returns says so.
-//
-// RED ON PURPOSE: every body is a `todo()`.  Run with `--isolate`.
 
 use std.test
 use std.bytes

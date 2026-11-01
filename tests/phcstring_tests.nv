@@ -9,7 +9,6 @@
 // against what every other Argon2 writes, and not against what this
 // package happens to write.
 //
-// RED ON PURPOSE: every body is a `todo()`.  Run with `--isolate`.
 
 use std.test
 use std.bytes
@@ -79,20 +78,20 @@ fn test_the_memory_demand_is_readable_without_agreeing_to_spend_it() [io]
 
 @test
 fn test_verification_answers_true_false_and_unreadable_as_three_things() [io]
-    let mem = bytes.zeros(32 * 1024)
+    var mem = bytes.zeros(32 * 1024)
 
     test.case("the right password is Ok(true)")
-    match phcstring.verify(sample(), bytes.from_str("password"), mem)
+    match phcstring.verify(sample(), bytes.from_str("password"), var mem)
         Err(_) => test.fail("this string came out of the reference implementation")
         Ok(ok) => test.assert(ok)
 
     test.case("the wrong password is Ok(false) — an answer, not an error")
-    match phcstring.verify(sample(), bytes.from_str("Password"), mem)
+    match phcstring.verify(sample(), bytes.from_str("Password"), var mem)
         Err(_) => test.fail("a wrong password is a login attempt, not a malformed row")
-        Ok(ok) => test.assert(ok == false)
+        Ok(ok) => test.assert(not ok)
 
     test.case("an unreadable row is Err — a database problem, logged differently")
-    match phcstring.verify("not a phc string", bytes.from_str("password"), mem)
+    match phcstring.verify("not a phc string", bytes.from_str("password"), var mem)
         Ok(_)  => test.fail("that is not a hash")
         Err(e) =>
             match e
@@ -117,23 +116,23 @@ fn test_a_keyed_hash_needs_the_key_the_string_does_not_carry() [io]
     // only for a caller that already holds it, and the same string
     // read WITHOUT the key answers false rather than erroring — the
     // string is well-formed, the derivation simply did not match.
-    let mem = bytes.zeros(32 * 1024)
+    var mem = bytes.zeros(32 * 1024)
     let key = bytes.from_hex("0303030303030303") ?? bytes.zeros(8)
     let ad = bytes.from_hex("040404040404040404040404") ?? bytes.zeros(12)
 
     test.case("the unkeyed sample does not verify when a key is supplied")
-    match phcstring.verify_keyed(sample(), bytes.from_str("password"), key, ad, mem)
+    match phcstring.verify_keyed(sample(), bytes.from_str("password"), key, ad, var mem)
         Err(_) => test.fail("the string is well-formed; the key is what differs")
-        Ok(ok) => test.assert(ok == false)
+        Ok(ok) => test.assert(not ok)
 
     test.case("and with two empty arguments it agrees with the unkeyed form")
     match phcstring.verify_keyed(sample(), bytes.from_str("password"), bytes.zeros(0),
-                                 bytes.zeros(0), mem)
+                                 bytes.zeros(0), var mem)
         Err(_) => test.fail("empty key and empty associated data are legal")
         Ok(ok) => test.assert(ok)
 
     test.case("a malformed row is still Err, key or no key")
-    match phcstring.verify_keyed("not a phc string", bytes.from_str("password"), key, ad, mem)
+    match phcstring.verify_keyed("not a phc string", bytes.from_str("password"), key, ad, var mem)
         Ok(_)  => test.fail("that is not a hash")
         Err(e) =>
             match e
@@ -183,4 +182,4 @@ fn test_a_hash_weaker_than_the_current_policy_asks_to_be_replaced() [io]
         Ok(p)  =>
             match phcstring.needs_rehash(sample(), p)
                 Err(_) => test.fail("this string came out of the reference implementation")
-                Ok(b)  => test.assert(b == false)
+                Ok(b)  => test.assert(not b)

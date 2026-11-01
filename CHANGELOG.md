@@ -5,6 +5,52 @@ All notable changes to argon2-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.0 — 2026-11-01
+
+The first implementation: every body is real, `stability = "experimental"`.
+
+### Added
+
+- Argon2d, Argon2i and Argon2id at versions 0x10 and 0x13, with the key K
+  and the associated data X, checked against RFC 9106 section 5's three
+  vectors and seven more from an independent reference (see the README).
+- The PHC string reader and writer, constant-time `verify` and
+  `verify_keyed`, and `needs_rehash`.
+- `Argon2Error.Argon2ParameterTooLarge(which, got, most)`. RFC 9106 hashes
+  `memory_kib`, `time_cost` and `tag_len` into H0 as four bytes each; past
+  2^32 - 1 the number would be truncated and a different function computed
+  under the same parameters, and the interface had no refusal for it.
+- A dependency on blake2-nv ^0.1, for BLAKE2b.
+- `tests/argon2_edge_tests.nv` and `tests/coverage.sh`.
+
+### Changed
+
+- **Breaking, signatures.** The buffers a function writes into are now
+  `var`: `argon2.hash_into` and `argon2.hash_keyed_into` (`memory`, `out`)
+  and `phcstring.verify` and `phcstring.verify_keyed` (`memory`). The
+  compiler refuses a write through a parameter that is not `var` (E2036). A
+  caller passing a fresh value (`bytes.zeros(n)`) is unaffected; a caller
+  passing its own variable writes `var name` at the call. In
+  `tests/phcstring_tests.nv` the working buffer is therefore declared `var`
+  and passed as `var mem`; no assertion changed.
+- `phcstring.decode` reads a line with no `v=` field as version 0x10, which
+  is how the original paper's strings are spelled. `encode` always writes
+  the field.
+- `phcstring.needs_rehash` is true when the stored variant differs from the
+  wanted one, as well as when a cost or the tag is lower or the version is
+  older.
+- The "RED ON PURPOSE" stamps are removed from the suites.
+- The enum documentation counted the refusals wrongly (six and four); it now
+  says eight and three.
+
+### Known
+
+- The lanes are computed one after another; there are no threads in a
+  `core` package. About 3.4 microseconds a block in a compiled program.
+- The working memory still holds password-derived data when a call returns;
+  wiping it is the caller's.
+- No device build: the buffers are `Bytes`.
+
 ## 0.0.2 — 2026-09-12
 
 ### Changed — The README is rewritten in plain technical-writer prose; no signature changed.

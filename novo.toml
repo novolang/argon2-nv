@@ -1,15 +1,10 @@
 [package]
 name        = "argon2-nv"
-version     = "0.0.2"
+version     = "0.1.0"
 description = "Argon2 password hashing — Argon2id by default, Argon2i and Argon2d nameable — with the working memory supplied by the CALLER.  `memory_bytes` says how many bytes a parameter set demands and `memory_bytes_for` says how many an untrusted PHC string demands, so a server can decline a four-gigabyte verification before it allocates one."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`, and the memory is the reason it can be.  Argon2 is defined by
 # using a lot of memory, which is exactly what a `core` package may not
@@ -25,7 +20,7 @@ category    = "crypto"
 tags        = ["argon2", "argon2id", "argon2i", "argon2d", "password-hashing", "phc", "rfc-9106", "kdf", "key-stretching"]
 repository  = "https://github.com/novolang/argon2-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.22.0"
 
 # A library: no `main`, so `novo pkg build` type- and effect-checks
 # every module under `src/` and writes no binary.
@@ -37,13 +32,9 @@ novo        = ">= 0.8.9"
 # crypto-nv supplies `digest.ct_eq`, and verification is the one place
 # in this package where a comparison must not stop at the first
 # differing byte.
-#
-# NOTE FOR THE IMPLEMENTATION LANE: crypto-nv 0.1.1 publishes SHA-1,
-# SHA-256, SHA-512, MD5 and HMAC over each.  It does NOT publish
-# BLAKE2b, and Argon2 is defined over BLAKE2b — RFC 9106 §3.2 uses it
-# for both the initial hash H and the variable-length H'.  There is no
-# blake2 row on the grid either.  So the primitive this package needs
-# most does not exist anywhere yet; the gap is named in the README's
-# Status section rather than hidden behind a `todo()`, and closing it
-# means either a BLAKE2b in crypto-nv or a blake2-nv row of its own.
 crypto-nv = "^0.1"
+#
+# blake2-nv supplies BLAKE2b: RFC 9106 section 3.2 uses it for the
+# initial hash H and for the variable-length H'.  crypto-nv publishes no
+# BLAKE function.
+blake2-nv = "^0.1"
