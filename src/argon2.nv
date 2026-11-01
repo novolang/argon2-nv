@@ -1,10 +1,6 @@
 // argon2.nv — the parameters, the three variants, and the hash into a
 // caller's buffer.
 //
-// Every body is a `todo()`.  The signatures and the effect rows are
-// the design and the compiler checks them as claims; see the README
-// for the stamp and for what is deliberately absent.
-//
 // WHY A PASSWORD NEEDS THIS AND NOT A HASH.  SHA-256 is fast, which is
 // the property you want everywhere except here: an attacker holding a
 // stolen table tries billions of candidate passwords a second against
@@ -30,8 +26,8 @@
 // four-gigabyte demand.  With the memory inside, the only way to find
 // out is to try; with the memory outside, `phcstring.memory_bytes_for`
 // reads the demand and the caller declines it in two lines.  The same
-// shape is what lets a firmware image hold ONE static buffer and
-// verify a passphrase against it with no allocator running at all.
+// shape is what lets a server hold ONE buffer and verify a thousand
+// passwords against it.
 //
 // PARALLELISM IS A PARAMETER, NOT A SPEEDUP, HERE.  `lanes` changes
 // the tag: Argon2 with p=4 and Argon2 with p=1 are different functions
@@ -42,6 +38,10 @@
 // parameters for a server should know that the wall-clock cost of p=4
 // here is the cost of four lanes in sequence, and pick t and m
 // accordingly.
+
+use std.bytes
+use std.int
+use b2bytes
 
 // One Argon2 memory block, in bytes.  RFC 9106 §3.1: the working
 // memory is an array of 1024-byte blocks, and every size in this
@@ -153,9 +153,9 @@ pub struct Argon2Params
 // Why a hash could not be produced, or an encoded string could not be
 // read.
 //
-// The first six are refusals of parameters or buffers — the caller
+// The first eight are refusals of parameters or buffers — the caller
 // asked for something Argon2 does not define, or handed over a buffer
-// that is the wrong size.  The last four belong to the PHC string
+// that is the wrong size.  The last three belong to the PHC string
 // codec in `phcstring` and are here so one type covers the package.
 pub enum Argon2Error
     // `memory_kib` is below `8 * lanes`, which RFC 9106 §3.1 makes the
@@ -179,6 +179,11 @@ pub enum Argon2Error
     // The output buffer is not exactly `tag_len` bytes.  A tag has one
     // length and it is in the parameters.
     Argon2TagBufferWrong(got: Int, want: Int)
+    // A parameter is above what the four bytes RFC 9106 hashes it into
+    // can hold: `memory_kib`, `time_cost` or `tag_len` past 2^32 - 1.
+    // `which` names the field.  Hashing it anyway would truncate the
+    // number and compute a different function under the same name.
+    Argon2ParameterTooLarge(which: Str, got: Int, most: Int)
     // An encoded string does not have the PHC shape: the leading `$`,
     // the variant, the version field, the three cost fields, the salt
     // and the tag, in that order.  `at` is the byte offset where the
@@ -190,6 +195,455 @@ pub enum Argon2Error
     // An encoded string names a version that is neither 16 nor 19.
     Argon2UnknownVersion(got: Int)
 
+// ── Internals ────────────────────────────────────────────────────────
+
+// The largest value a parameter stored in four bytes can take.
+const U32_MOST = 4294967295
+
+// The largest lane count: 2^24 - 1 (RFC 9106 section 3.1).
+const LANES_MOST = 16777215
+
+// The low 32 bits of a word.
+const LOW32 = 4294967295
+
+// The version number RFC 9106 gives the current specification, 0x13.
+const VERSION_13 = 19
+
+// The version number of the original paper, 0x10.
+const VERSION_10 = 16
+
+// One block as 128 little-endian 64-bit words.  A value struct, so a
+// block lives in the frame of the function working on it.
+@value
+struct Blk
+    w: [Int; 128]
+
+// The block of 128 zero words.
+fn zero_blk() -> Blk
+    Blk { w: [0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0] }
+
+impl Blk
+    // Word `i` replaced.
+    fn put(var self, i: Int, v: Int)
+        self.w[i] = v
+
+    // The BlaMka mixing step of RFC 9106 section 3.5 over words `a`,
+    // `b`, `c`, `d`.  Each `+ 2 * lo(x) * lo(y)` is the multiplication
+    // that makes the function costly on a GPU; the sums and the
+    // products are modulo 2^64, so they are the wrapping operations.
+    fn gb(var self, a: Int, b: Int, c: Int, d: Int)
+        var va = self.w[a]
+        var vb = self.w[b]
+        var vc = self.w[c]
+        var vd = self.w[d]
+        va = mka(va, vb)
+        vd = rotr64(vd ^ va, 32)
+        vc = mka(vc, vd)
+        vb = rotr64(vb ^ vc, 24)
+        va = mka(va, vb)
+        vd = rotr64(vd ^ va, 16)
+        vc = mka(vc, vd)
+        vb = rotr64(vb ^ vc, 63)
+        self.w[a] = va
+        self.w[b] = vb
+        self.w[c] = vc
+        self.w[d] = vd
+
+    // The permutation P of section 3.6 over sixteen words at the given
+    // positions: four column steps, then four diagonal steps.
+    fn perm(var self, i0: Int, i1: Int, i2: Int, i3: Int, i4: Int, i5: Int, i6: Int, i7: Int,
+            i8: Int, i9: Int, i10: Int, i11: Int, i12: Int, i13: Int, i14: Int, i15: Int)
+        self.gb(i0, i4, i8, i12)
+        self.gb(i1, i5, i9, i13)
+        self.gb(i2, i6, i10, i14)
+        self.gb(i3, i7, i11, i15)
+        self.gb(i0, i5, i10, i15)
+        self.gb(i1, i6, i11, i12)
+        self.gb(i2, i7, i8, i13)
+        self.gb(i3, i4, i9, i14)
+
+    // P over each of the eight rows of sixteen consecutive words.
+    fn rows(var self)
+        for i in 0..8
+            let r = 16 * i
+            self.perm(r, r + 1, r + 2, r + 3, r + 4, r + 5, r + 6, r + 7,
+                      r + 8, r + 9, r + 10, r + 11, r + 12, r + 13, r + 14, r + 15)
+
+    // P over each of the eight columns: word pairs 2i and 2i + 1 of
+    // each row.
+    fn cols(var self)
+        for i in 0..8
+            let c = 2 * i
+            self.perm(c, c + 1, c + 16, c + 17, c + 32, c + 33, c + 48, c + 49,
+                      c + 64, c + 65, c + 80, c + 81, c + 96, c + 97, c + 112, c + 113)
+
+// `a + b + 2 * lo(a) * lo(b)` modulo 2^64.
+fn mka(a: Int, b: Int) -> Int
+    let prod = int.wrapping_mul(a & LOW32, b & LOW32)
+    int.wrapping_add(int.wrapping_add(a, b), int.wrapping_add(prod, prod))
+
+// A 64-bit rotation right by `n`, 1 to 63.
+fn rotr64(x: Int, n: Int) -> Int
+    (x >>> n) | (x << (64 - n))
+
+// `a` XOR `b`, word by word.
+fn xor_blk(a: Blk, b: Blk) -> Blk
+    var out = a
+    for i in 0..128
+        out.put(i, a.w[i] ^ b.w[i])
+    out
+
+// The compression function G of section 3.5: XOR the two inputs, run
+// P over the rows and then over the columns, XOR the input back in.
+fn g(x: Blk, y: Blk) -> Blk
+    let r = xor_blk(x, y)
+    var z = r
+    z.rows()
+    z.cols()
+    xor_blk(z, r)
+
+// The block at byte offset `off` of `mem`.
+fn load(mem: Bytes, off: Int) -> Blk
+    var b = zero_blk()
+    for i in 0..128
+        b.put(i, bytes.u64_le_at(mem, off + 8 * i) ?? 0)
+    b
+
+// `b` written at byte offset `off` of `mem`.
+fn store(var mem: Bytes, off: Int, b: Blk)
+    for i in 0..128
+        bytes.set_u64_le(mem, off + 8 * i, b.w[i])
+
+// The variant as the number RFC 9106 hashes into H0: 0, 1 or 2.
+fn kind_code(k: Argon2Kind) -> Int
+    match k
+        Argon2d  => 0
+        Argon2i  => 1
+        Argon2id => 2
+
+// The version as the number RFC 9106 hashes into H0: 0x10 or 0x13.
+fn version_code(v: Argon2Version) -> Int
+    match v
+        Argon2V10 => VERSION_10
+        Argon2V13 => VERSION_13
+
+// BLAKE2b of `msg` at a digest length of `n`, 1 to 64.
+fn b2(msg: Bytes, n: Int) -> Bytes
+    match b2bytes.blake2b_into(msg, bytes.zeros(n))
+        Ok(d)  => d
+        // cov: skip — `n` is 1 to 64 at every call, which is the only refusal this has
+        Err(_) => bytes.zeros(n)
+
+// The variable-length hash H' of section 3.3: `t` bytes out of `msg`.
+//
+// Up to 64 bytes it is one BLAKE2b with the length in front.  Past
+// that it is a chain: each link hashes the one before at 64 bytes and
+// contributes its first 32, and the last link is hashed at whatever
+// length is left.
+fn hprime(msg: Bytes, t: Int) -> Bytes
+    let first = b2(bytes.u32_le(t) + msg, least(t, 64))
+    if t <= 64
+        first
+    else
+        let r = (t + 31) / 32 - 2
+        var out = bytes.zeros(t)
+        var link = bytes.clone(first)
+        bytes.copy_into(out, 0, link, 0, 32)
+        for i in 1..r
+            link = b2(link, 64)
+            bytes.copy_into(out, 32 * i, link, 0, 32)
+        link = b2(link, t - 32 * r)
+        bytes.copy_into(out, 32 * r, link, 0, t - 32 * r)
+        out
+
+// The values every segment of one computation shares.
+@value
+struct Ctx
+    // 0, 1 or 2: Argon2d, Argon2i, Argon2id.
+    y: Int
+    // 16 or 19.
+    v: Int
+    // The lane count.
+    lanes: Int
+    // Blocks per lane.
+    q: Int
+    // Blocks per segment: a quarter of `q`.
+    sl: Int
+    // The memory size after rounding down, in blocks.
+    m_prime: Int
+    // The number of passes.
+    t: Int
+
+// The next 128 pseudo-random words of Argon2i addressing: the input
+// block with its counter advanced, put through G twice with a zero
+// block (section 3.4.2).
+fn next_addresses(var input: Blk) -> Blk
+    input.put(6, input.w[6] + 1)
+    g(zero_blk(), g(zero_blk(), input))
+
+// Which block a pseudo-random word picks to read, as an index into the
+// reference lane (section 3.4.1.2).
+fn reference_index(cx: Ctx, round: Int, slice: Int, idx: Int, j1: Int, same_lane: Bool) -> Int
+    let area = if round == 0
+        if slice == 0
+            idx - 1
+        elif same_lane
+            slice * cx.sl + idx - 1
+        elif idx == 0
+            slice * cx.sl - 1
+        else
+            slice * cx.sl
+    elif same_lane
+        cx.q - cx.sl + idx - 1
+    elif idx == 0
+        cx.q - cx.sl - 1
+    else
+        cx.q - cx.sl
+    let x = int.wrapping_mul(j1, j1) >>> 32
+    let y = int.wrapping_mul(area, x) >>> 32
+    let rel = area - 1 - y
+    let start = if round == 0
+        0
+    elif slice == 3
+        0
+    else
+        (slice + 1) * cx.sl
+    (start + rel) % cx.q
+
+// Fill one segment: the blocks of lane `lane` in slice `slice` of pass
+// `pass`.
+fn fill_segment(var mem: Bytes, cx: Ctx, round: Int, lane: Int, slice: Int)
+    let independent = cx.y == 1 or cx.y == 2 and round == 0 and slice < 2
+    let first = if round == 0 and slice == 0
+        2
+    else
+        0
+    var input = zero_blk()
+    input.put(0, round)
+    input.put(1, lane)
+    input.put(2, slice)
+    input.put(3, cx.m_prime)
+    input.put(4, cx.t)
+    input.put(5, cx.y)
+    var addr = zero_blk()
+    if independent and first > 0
+        addr = next_addresses(var input)
+    for idx in first..cx.sl
+        let col = slice * cx.sl + idx
+        let prev_col = if col == 0
+            cx.q - 1
+        else
+            col - 1
+        let prev = load(mem, (lane * cx.q + prev_col) * ARGON2_BLOCK_BYTES)
+        if independent and idx % 128 == 0
+            addr = next_addresses(var input)
+        let pr = if independent
+            addr.w[idx % 128]
+        else
+            prev.w[0]
+        let j1 = pr & LOW32
+        let j2 = pr >>> 32
+        let ref_lane = if round == 0 and slice == 0
+            lane
+        else
+            j2 % cx.lanes
+        let abs = reference_index(cx, round, slice, idx, j1, ref_lane == lane)
+        let other = load(mem, (ref_lane * cx.q + abs) * ARGON2_BLOCK_BYTES)
+        let here = (lane * cx.q + col) * ARGON2_BLOCK_BYTES
+        var next = g(prev, other)
+        if round > 0 and cx.v == VERSION_13
+            next = xor_blk(next, load(mem, here))
+        store(var mem, here, next)
+
+// Every check on a parameter set, in the order the refusals are listed.
+fn check_params(kind: Argon2Kind, memory_kib: Int, time_cost: Int, lanes: Int,
+                tag_len: Int) -> ?Argon2Error
+    if lanes < 1 or lanes > LANES_MOST
+        Some(Argon2LanesOutOfRange(lanes))
+    elif memory_kib < 8 * lanes
+        Some(Argon2MemoryTooSmall(memory_kib, 8 * lanes))
+    elif memory_kib > U32_MOST
+        Some(Argon2ParameterTooLarge("memory_kib", memory_kib, U32_MOST))
+    elif time_cost < 1
+        Some(Argon2TimeCostTooSmall(time_cost))
+    elif time_cost > U32_MOST
+        Some(Argon2ParameterTooLarge("time_cost", time_cost, U32_MOST))
+    elif tag_len < ARGON2_TAG_BYTES_LEAST
+        Some(Argon2TagTooShort(tag_len, ARGON2_TAG_BYTES_LEAST))
+    elif tag_len > U32_MOST
+        Some(Argon2ParameterTooLarge("tag_len", tag_len, U32_MOST))
+    else
+        None
+
+// The smaller of two numbers.
+fn least(a: Int, b: Int) -> Int
+    if a < b
+        a
+    else
+        b
+
+// The computation itself, the parameters and the buffers checked.
+fn derive(p: Argon2Params, password: Bytes, salt: Bytes, secret: Bytes, ad: Bytes,
+          var memory: Bytes, var out: Bytes) -> Bytes
+    let lanes = p.lanes
+    let m_prime = blocks(p)
+    let q = m_prime / lanes
+    let cx = Ctx { y: kind_code(p.kind), v: version_code(p.version), lanes: lanes, q: q,
+                   sl: q / 4, m_prime: m_prime, t: p.time_cost }
+    let h0 = b2(bytes.concat([bytes.u32_le(lanes), bytes.u32_le(p.tag_len), bytes.u32_le(p.memory_kib),
+                              bytes.u32_le(p.time_cost), bytes.u32_le(cx.v), bytes.u32_le(cx.y),
+                              bytes.u32_le(bytes.len(password)), password,
+                              bytes.u32_le(bytes.len(salt)), salt,
+                              bytes.u32_le(bytes.len(secret)), secret,
+                              bytes.u32_le(bytes.len(ad)), ad]),
+                              64)
+    for lane in 0..lanes
+        for k in 0..2
+            let seed = bytes.concat([h0, bytes.u32_le(k), bytes.u32_le(lane)])
+            bytes.copy_into(memory,
+                (lane * q + k) * ARGON2_BLOCK_BYTES,
+                hprime(seed, ARGON2_BLOCK_BYTES),
+                0,
+                ARGON2_BLOCK_BYTES)
+    for round in 0..p.time_cost
+        for slice in 0..4
+            for lane in 0..lanes
+                fill_segment(var memory, cx, round, lane, slice)
+    var acc = load(memory, (q - 1) * ARGON2_BLOCK_BYTES)
+    for lane in 1..lanes
+        acc = xor_blk(acc, load(memory, (lane * q + q - 1) * ARGON2_BLOCK_BYTES))
+    var last = bytes.zeros(ARGON2_BLOCK_BYTES)
+    store(var last, 0, acc)
+    bytes.copy_into(out, 0, hprime(last, p.tag_len), 0, p.tag_len)
+    out
+
 // What went wrong, in words, for a caller that logs rather than
 // branches.
 //
@@ -199,7 +653,18 @@ pub enum Argon2Error
 // returning `Result<_, Str>`.
 impl Error for Argon2Error
     fn message(self) -> Str
-        todo("argon2-nv.argon2.Argon2Error.message")
+        match self
+            Argon2MemoryTooSmall(got, least)          => "argon2: memory of ${got} KiB is below the least of ${least} KiB (8 per lane)"
+            Argon2TimeCostTooSmall(got)               => "argon2: time cost ${got} is below 1"
+            Argon2LanesOutOfRange(got)                => "argon2: ${got} lanes is outside 1 ..= 16777215"
+            Argon2TagTooShort(got, least)             => "argon2: tag length ${got} is below the least of ${least} bytes"
+            Argon2SaltTooShort(got, least)            => "argon2: salt of ${got} bytes is below the least of ${least} bytes"
+            Argon2MemoryBufferTooSmall(got, want)     => "argon2: working buffer of ${got} bytes is below the ${want} the parameters need"
+            Argon2TagBufferWrong(got, want)           => "argon2: output buffer of ${got} bytes is not the tag length of ${want}"
+            Argon2ParameterTooLarge(which, got, most) => "argon2: ${which} of ${got} is above ${most}"
+            Argon2BadEncoding(at)                     => "argon2: the encoded hash is malformed at byte ${at}"
+            Argon2UnknownVariant                      => "argon2: the encoded hash names an unknown variant"
+            Argon2UnknownVersion(got)                 => "argon2: the encoded hash names version ${got}, which is neither 16 nor 19"
 
 // The PHC spelling of a variant: `argon2d`, `argon2i`, `argon2id`.
 //
@@ -213,7 +678,10 @@ impl Error for Argon2Error
 //     println(argon2.kind_name(Argon2i))   // argon2i
 // ```
 pub fn kind_name(k: Argon2Kind) -> Str []
-    todo("argon2-nv.argon2.kind_name")
+    match k
+        Argon2d  => "argon2d"
+        Argon2i  => "argon2i"
+        Argon2id => "argon2id"
 
 // The variant a PHC spelling names, or `None` for anything else.
 //
@@ -229,7 +697,11 @@ pub fn kind_name(k: Argon2Kind) -> Str []
 //     println("${argon2.kind_named("argon2id") == Some(Argon2id)}")
 // ```
 pub fn kind_named(name: Str) -> ?Argon2Kind []
-    todo("argon2-nv.argon2.kind_named")
+    match name
+        "argon2d"  => Some(Argon2d)
+        "argon2i"  => Some(Argon2i)
+        "argon2id" => Some(Argon2id)
+        _          => None
 
 // Build a parameter set, checking every range RFC 9106 §3.1 imposes.
 //
@@ -252,7 +724,10 @@ pub fn kind_named(name: Str) -> ?Argon2Kind []
 // ```
 pub fn params(kind: Argon2Kind, memory_kib: Int, time_cost: Int, lanes: Int,
               tag_len: Int) -> Result<Argon2Params, Argon2Error> []
-    todo("argon2-nv.argon2.params")
+    match check_params(kind, memory_kib, time_cost, lanes, tag_len)
+        Some(e) => Err(e)
+        None    => Ok(Argon2Params { kind: kind, version: Argon2V13, memory_kib: memory_kib,
+                                  time_cost: time_cost, lanes: lanes, tag_len: tag_len })
 
 // The same parameters under a different specification version.
 //
@@ -260,7 +735,8 @@ pub fn params(kind: Argon2Kind, memory_kib: Int, time_cost: Int, lanes: Int,
 // string and has to reproduce whatever made it.  A caller choosing
 // parameters for a new password never needs this.
 pub fn with_version(p: Argon2Params, v: Argon2Version) -> Argon2Params []
-    todo("argon2-nv.argon2.with_version")
+    Argon2Params { kind: p.kind, version: v, memory_kib: p.memory_kib, time_cost: p.time_cost,
+                   lanes: p.lanes, tag_len: p.tag_len }
 
 // RFC 9106 §4's FIRST RECOMMENDED option: Argon2id, one pass over
 // 2 GiB, four lanes, a 32-byte tag.
@@ -278,7 +754,8 @@ pub fn with_version(p: Argon2Params, v: Argon2Version) -> Argon2Params []
 //     println("${argon2.rfc9106_high_memory().memory_kib}")   // 2097152
 // ```
 pub fn rfc9106_high_memory() -> Argon2Params []
-    todo("argon2-nv.argon2.rfc9106_high_memory")
+    Argon2Params { kind: Argon2id, version: Argon2V13, memory_kib: 2097152, time_cost: 1,
+                   lanes: 4, tag_len: 32 }
 
 // RFC 9106 §4's SECOND RECOMMENDED option: Argon2id, three passes over
 // 64 MiB, four lanes, a 32-byte tag.
@@ -294,7 +771,8 @@ pub fn rfc9106_high_memory() -> Argon2Params []
 //     println("${argon2.rfc9106_low_memory().time_cost}")   // 3
 // ```
 pub fn rfc9106_low_memory() -> Argon2Params []
-    todo("argon2-nv.argon2.rfc9106_low_memory")
+    Argon2Params { kind: Argon2id, version: Argon2V13, memory_kib: 65536, time_cost: 3,
+                   lanes: 4, tag_len: 32 }
 
 // How many 1024-byte blocks these parameters use.
 //
@@ -310,7 +788,7 @@ pub fn rfc9106_low_memory() -> Argon2Params []
 //     println("${argon2.blocks(argon2.rfc9106_low_memory())}")   // 65536
 // ```
 pub fn blocks(p: Argon2Params) -> Int []
-    todo("argon2-nv.argon2.blocks")
+    4 * p.lanes * (p.memory_kib / (4 * p.lanes))
 
 // How many bytes of working memory these parameters demand:
 // `blocks(p) * ARGON2_BLOCK_BYTES`.
@@ -332,7 +810,7 @@ pub fn blocks(p: Argon2Params) -> Int []
 //     println("${argon2.memory_bytes(argon2.rfc9106_low_memory())}")   // 67108864
 // ```
 pub fn memory_bytes(p: Argon2Params) -> Int []
-    todo("argon2-nv.argon2.memory_bytes")
+    blocks(p) * ARGON2_BLOCK_BYTES
 
 // Hash `password` with `salt` under `p`, using `memory` as the working
 // buffer and writing the tag into `out`.
@@ -362,14 +840,14 @@ pub fn memory_bytes(p: Argon2Params) -> Int []
 //
 // fn main() [io]
 //     let p = argon2.rfc9106_low_memory()
-//     let scratch = bytes.zeros(argon2.memory_bytes(p))
-//     match argon2.hash_into(p, bytes.from_str("hunter2"), bytes.zeros(16), scratch, bytes.zeros(32))
+//     var scratch = bytes.zeros(argon2.memory_bytes(p))
+//     match argon2.hash_into(p, bytes.from_str("hunter2"), bytes.zeros(16), var scratch, bytes.zeros(32))
 //         Ok(tag) => println("${bytes.len(tag)}")
 //         Err(_)  => println("refused")
 // ```
-pub fn hash_into(p: Argon2Params, password: Bytes, salt: Bytes, memory: Bytes,
-                 out: Bytes) -> Result<Bytes, Argon2Error> []
-    todo("argon2-nv.argon2.hash_into")
+pub fn hash_into(p: Argon2Params, password: Bytes, salt: Bytes, var memory: Bytes,
+                 var out: Bytes) -> Result<Bytes, Argon2Error> []
+    hash_keyed_into(p, password, salt, bytes.zeros(0), bytes.zeros(0), var memory, var out)
 
 // The same, with the two optional inputs RFC 9106 §3.1 defines and
 // almost nobody uses.
@@ -387,5 +865,15 @@ pub fn hash_into(p: Argon2Params, password: Bytes, salt: Bytes, memory: Bytes,
 // separately: an encoded hash produced this way cannot be verified by
 // anything that does not already know K and X.
 pub fn hash_keyed_into(p: Argon2Params, password: Bytes, salt: Bytes, secret: Bytes, ad: Bytes,
-                       memory: Bytes, out: Bytes) -> Result<Bytes, Argon2Error> []
-    todo("argon2-nv.argon2.hash_keyed_into")
+                       var memory: Bytes, var out: Bytes) -> Result<Bytes, Argon2Error> []
+    match check_params(p.kind, p.memory_kib, p.time_cost, p.lanes, p.tag_len)
+        Some(e) => Err(e)
+        None    =>
+            if bytes.len(salt) < ARGON2_SALT_BYTES_LEAST
+                Err(Argon2SaltTooShort(bytes.len(salt), ARGON2_SALT_BYTES_LEAST))
+            elif bytes.len(memory) < memory_bytes(p)
+                Err(Argon2MemoryBufferTooSmall(bytes.len(memory), memory_bytes(p)))
+            elif bytes.len(out) != p.tag_len
+                Err(Argon2TagBufferWrong(bytes.len(out), p.tag_len))
+            else
+                Ok(derive(p, password, salt, secret, ad, var memory, var out))
