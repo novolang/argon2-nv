@@ -51,6 +51,8 @@ The first implementation: every body is real, `stability = "experimental"`.
   wiping it is the caller's.
 - No device build: the buffers are `Bytes`.
 
+This release requires novo 0.23.0 or later.
+
 ## 0.0.2 — 2026-09-12
 
 ### Changed — The README is rewritten in plain technical-writer prose; no signature changed.
