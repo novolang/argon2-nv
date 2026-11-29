@@ -5,6 +5,12 @@ All notable changes to argon2-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- The BLAKE2b round of Argon2 calls `bits.rotate_right` in place of its private `rotr64`, 3 lines.  No signature of the package and no answer changed; the compiled rotation is the same, 0.32 s for 800 million rotations either way.  The package needs novo-lang 0.26.3 or later, the release that carries the `bits` calls.
+
 ## 0.1.0 — 2026-11-01
 
 The first implementation: every body is real, `stability = "experimental"`.

@@ -39,6 +39,7 @@
 // here is the cost of four lanes in sequence, and pick t and m
 // accordingly.
 
+use std.bits
 use std.bytes
 use std.int
 use b2bytes
@@ -364,13 +365,13 @@ impl Blk
         var vc = self.w[c]
         var vd = self.w[d]
         va = mka(va, vb)
-        vd = rotr64(vd ^ va, 32)
+        vd = bits.rotate_right(vd ^ va, 32)
         vc = mka(vc, vd)
-        vb = rotr64(vb ^ vc, 24)
+        vb = bits.rotate_right(vb ^ vc, 24)
         va = mka(va, vb)
-        vd = rotr64(vd ^ va, 16)
+        vd = bits.rotate_right(vd ^ va, 16)
         vc = mka(vc, vd)
-        vb = rotr64(vb ^ vc, 63)
+        vb = bits.rotate_right(vb ^ vc, 63)
         self.w[a] = va
         self.w[b] = vb
         self.w[c] = vc
@@ -408,10 +409,6 @@ impl Blk
 fn mka(a: Int, b: Int) -> Int
     let prod = int.wrapping_mul(a & LOW32, b & LOW32)
     int.wrapping_add(int.wrapping_add(a, b), int.wrapping_add(prod, prod))
-
-// A 64-bit rotation right by `n`, 1 to 63.
-fn rotr64(x: Int, n: Int) -> Int
-    (x >>> n) | (x << (64 - n))
 
 // `a` XOR `b`, word by word.
 fn xor_blk(a: Blk, b: Blk) -> Blk
