@@ -465,7 +465,7 @@ fn b2(msg: Bytes, n: Int) -> Bytes
 // contributes its first 32, and the last link is hashed at whatever
 // length is left.
 fn hprime(msg: Bytes, t: Int) -> Bytes
-    let first = b2(bytes.u32_le(t) + msg, least(t, 64))
+    let first = b2(bytes.u32_le(t) + msg, math.min(t, 64))
     if t <= 64
         first
     else
@@ -598,13 +598,6 @@ fn check_params(kind: Argon2Kind, memory_kib: Int, time_cost: Int, lanes: Int,
         Some(Argon2ParameterTooLarge("tag_len", tag_len, U32_MOST))
     else
         None
-
-// The smaller of two numbers.
-fn least(a: Int, b: Int) -> Int
-    if a < b
-        a
-    else
-        b
 
 // The computation itself, the parameters and the buffers checked.
 fn derive(p: Argon2Params, password: Bytes, salt: Bytes, secret: Bytes, ad: Bytes,

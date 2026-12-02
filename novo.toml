@@ -1,6 +1,6 @@
 [package]
 name        = "argon2-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "Argon2 password hashing — Argon2id by default, Argon2i and Argon2d nameable — with the working memory supplied by the CALLER.  `memory_bytes` says how many bytes a parameter set demands and `memory_bytes_for` says how many an untrusted PHC string demands, so a server can decline a four-gigabyte verification before it allocates one."
 license     = "Apache-2.0"
 
@@ -20,7 +20,7 @@ category    = "crypto"
 tags        = ["argon2", "argon2id", "argon2i", "argon2d", "password-hashing", "phc", "rfc-9106", "kdf", "key-stretching"]
 repository  = "https://github.com/novolang/argon2-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.26.3"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type- and effect-checks
 # every module under `src/` and writes no binary.

@@ -5,6 +5,14 @@ All notable changes to argon2-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- Internal: the first block of the hash calls `math.min` in place of the private `least`. No public signature and no answer changed.
+
+This release requires novo 0.26.10 or later.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed
